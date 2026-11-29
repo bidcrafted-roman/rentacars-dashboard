@@ -8,7 +8,8 @@
 Переменные окружения:
   WINDSOR_API_KEY      ключ Windsor.ai
   BITRIX_WEBHOOK_URL   https://<портал>.bitrix24.kz/rest/<user>/<token>/
-  DASHBOARD_PASSWORD   пароль для шифрования (если пусто — пишется открытый data.json)
+  DASHBOARD_PASSWORD   пароль для шифрования (без него данные не публикуются,
+                       открытый data.json — только при ALLOW_PLAIN_DATA=true)
   PREV_DATA_URL        URL уже опубликованного файла данных (для инкрементального обновления)
   ADS_DAYS             сколько последних дней рекламы перезагружать (по умолчанию из config.json)
   FULL_REFRESH         "true" — перезагрузить всю историю с start_date
@@ -420,9 +421,14 @@ def main():
         (OUT_DIR / "data.enc.json").write_text(json.dumps(encrypt(payload, password)), encoding="utf-8")
         (OUT_DIR / "data.json").unlink(missing_ok=True)
         log("Записан docs/data/data.enc.json (зашифрован)")
-    else:
+    elif env("ALLOW_PLAIN_DATA").lower() == "true":
         (OUT_DIR / "data.json").write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
-        log("ВНИМАНИЕ: DASHBOARD_PASSWORD не задан — данные записаны без шифрования (docs/data/data.json)")
+        log("ВНИМАНИЕ: данные записаны без шифрования (docs/data/data.json)")
+    elif ads or deals:
+        log("ОШИБКА: не задан секрет DASHBOARD_PASSWORD — данные не опубликованы, чтобы не выложить их открыто")
+        sys.exit(1)
+    else:
+        log("Данных нет (не заданы секреты) — публикуется дашборд без данных")
 
     digest = hashlib.sha256(json.dumps(ads).encode()).hexdigest()[:12]
     log(f"Готово: {len(ads)} строк рекламы, {len(deals)} сделок, контрольная сумма {digest}")
