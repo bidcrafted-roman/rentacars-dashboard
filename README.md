@@ -33,7 +33,7 @@
 | Секрет | Значение |
 |---|---|
 | `WINDSOR_API_KEY` | ключ из windsor.ai → Settings → API key |
-| `BITRIX_WEBHOOK_URL` | Битрикс24 → Разработчикам → Другое → Входящий вебхук, права **CRM (crm)**. Вид: `https://<портал>.bitrix24.kz/rest/1/xxxxxxxx/` |
+| `BITRIX_WEBHOOK_URL` | Битрикс24 → Разработчикам → Другое → Входящий вебхук, права **CRM (crm)**. Уже создан: «Дашборд Rentacars (GitHub)» в b24.rentacars.kz → Разработчикам → Интеграции. Вид: `https://b24.rentacars.kz/rest/<id>/<токен>/` |
 | `DASHBOARD_PASSWORD` | пароль для входа в дашборд (длинный, от 12 символов) |
 
 ### 2. GitHub Pages

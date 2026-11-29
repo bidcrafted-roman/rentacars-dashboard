@@ -25,15 +25,18 @@
 
   "bitrix": {
     "enabled": true,
-    "category_ids": [],
+    "category_ids": [1, 2, 3, 5],
+    "_category_names": "1 — Отдел продаж, 2 — Отдел продаж Алматы, 3 — Отдел продаж Шымкент, 5 — Отдел продаж Астана",
     "channel_rules": {
       "meta": {
         "utm_source": ["facebook", "fb", "instagram", "ig", "meta"],
-        "source_id": []
+        "source_id": ["UC_ILVHVQ"],
+        "_source_names": "UC_ILVHVQ — Instagram Ads"
       },
       "google": {
         "utm_source": ["google", "gads", "adwords"],
-        "source_id": []
+        "source_id": ["UC_PPUNRT"],
+        "_source_names": "UC_PPUNRT — Google Ads"
       }
     }
   }
