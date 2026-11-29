@@ -1,0 +1,5 @@
+# данные собираются в GitHub Actions и публикуются только на Pages
+docs/data/
+__pycache__/
+.env
+.claude/

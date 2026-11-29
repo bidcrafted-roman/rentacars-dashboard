@@ -1,0 +1,434 @@
+"""
+Сборщик данных для дашборда Rentacars.
+
+Тянет ежедневную статистику Meta Ads и Google Ads через Windsor.ai API
+и сделки из Битрикс24 (входящий вебхук), складывает всё в один JSON,
+шифрует паролем (AES-256-GCM, ключ из PBKDF2-SHA256) и кладёт в docs/data/.
+
+Переменные окружения:
+  WINDSOR_API_KEY      ключ Windsor.ai
+  BITRIX_WEBHOOK_URL   https://<портал>.bitrix24.kz/rest/<user>/<token>/
+  DASHBOARD_PASSWORD   пароль для шифрования (если пусто — пишется открытый data.json)
+  PREV_DATA_URL        URL уже опубликованного файла данных (для инкрементального обновления)
+  ADS_DAYS             сколько последних дней рекламы перезагружать (по умолчанию из config.json)
+  FULL_REFRESH         "true" — перезагрузить всю историю с start_date
+"""
+
+import base64
+import datetime as dt
+import gzip
+import hashlib
+import json
+import os
+import sys
+import time
+from pathlib import Path
+
+import requests
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
+
+ROOT = Path(__file__).resolve().parent.parent
+OUT_DIR = ROOT / "docs" / "data"
+CONFIG = json.loads((ROOT / "config.json").read_text(encoding="utf-8"))
+
+PBKDF2_ITER = 250_000
+WINDSOR_URL = "https://connectors.windsor.ai/{connector}"
+RATES_URLS = [
+    "https://cdn.jsdelivr.net/npm/@fawazahmed0/currency-api@{date}/v1/currencies/{base}.min.json",
+    "https://{date}.currency-api.pages.dev/v1/currencies/{base}.min.json",
+]
+
+session = requests.Session()
+session.headers["User-Agent"] = "rentacars-dashboard/1.0"
+
+
+def log(*args):
+    print(*args, flush=True)
+
+
+def env(name, default=""):
+    return (os.environ.get(name) or default).strip()
+
+
+def daterange(d_from, d_to):
+    d = d_from
+    while d <= d_to:
+        yield d
+        d += dt.timedelta(days=1)
+
+
+def num(v):
+    try:
+        return float(v or 0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+# --------------------------------------------------------------------------- #
+# Шифрование (совместимо с WebCrypto в docs/app.js)
+# --------------------------------------------------------------------------- #
+
+def derive_key(password: str, salt: bytes) -> bytes:
+    kdf = PBKDF2HMAC(algorithm=hashes.SHA256(), length=32, salt=salt, iterations=PBKDF2_ITER)
+    return kdf.derive(password.encode("utf-8"))
+
+
+def encrypt(payload: dict, password: str) -> dict:
+    raw = gzip.compress(json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+    salt, iv = os.urandom(16), os.urandom(12)
+    ct = AESGCM(derive_key(password, salt)).encrypt(iv, raw, None)
+    b64 = lambda b: base64.b64encode(b).decode("ascii")
+    return {"v": 1, "kdf": "PBKDF2-SHA256", "iter": PBKDF2_ITER, "zip": "gzip",
+            "salt": b64(salt), "iv": b64(iv), "ct": b64(ct)}
+
+
+def decrypt(blob: dict, password: str) -> dict:
+    d = lambda s: base64.b64decode(s)
+    key = derive_key(password, d(blob["salt"]))
+    raw = AESGCM(key).decrypt(d(blob["iv"]), d(blob["ct"]), None)
+    return json.loads(gzip.decompress(raw).decode("utf-8"))
+
+
+# --------------------------------------------------------------------------- #
+# Предыдущие данные
+# --------------------------------------------------------------------------- #
+
+def load_previous(password: str) -> dict:
+    """Берём уже опубликованные данные, чтобы не перезагружать всю историю каждый раз."""
+    candidates = []
+    url = env("PREV_DATA_URL")
+    if url:
+        candidates.append(("url", url))
+    for name in ("data.enc.json", "data.json"):
+        p = OUT_DIR / name
+        if p.exists():
+            candidates.append(("file", p))
+
+    for kind, src in candidates:
+        try:
+            if kind == "url":
+                r = session.get(src, timeout=60)
+                if r.status_code != 200:
+                    log(f"Предыдущие данные по {src}: HTTP {r.status_code}")
+                    continue
+                blob = r.json()
+            else:
+                blob = json.loads(src.read_text(encoding="utf-8"))
+            if "ct" in blob:
+                if not password:
+                    continue
+                data = decrypt(blob, password)
+            else:
+                data = blob
+            log(f"Загружены предыдущие данные ({kind}): {len(data.get('ads', []))} строк рекламы, "
+                f"{len(data.get('deals', []))} сделок")
+            return data
+        except Exception as e:  # повреждённый файл, сменился пароль и т.п.
+            log(f"Не удалось прочитать предыдущие данные ({kind}): {e}")
+    log("Предыдущих данных нет — будет полная загрузка")
+    return {}
+
+
+# --------------------------------------------------------------------------- #
+# Курсы валют
+# --------------------------------------------------------------------------- #
+
+class Rates:
+    """Курсы к базовой валюте по дням. rates[date][CUR] = сколько CUR за 1 единицу базовой."""
+
+    def __init__(self, base: str, cache: dict):
+        self.base = base.upper()
+        self.cache = cache or {}
+
+    def _fetch(self, date: str) -> dict:
+        for tpl in RATES_URLS:
+            url = tpl.format(date=date, base=self.base.lower())
+            try:
+                r = session.get(url, timeout=30)
+                if r.status_code == 200:
+                    j = r.json()
+                    return {k.upper(): v for k, v in j[self.base.lower()].items()
+                            if k.upper() in ("USD", "EUR", "KZT", "RUB", "UZS", "KGS", "GEL", "AED", "TRY", "INR")}
+            except Exception:
+                pass
+        return {}
+
+    def get(self, date: str, cur: str) -> float:
+        cur = (cur or self.base).upper()
+        if cur == self.base:
+            return 1.0
+        today = dt.date.today().isoformat()
+        day = self.cache.get(date)
+        if not day or cur not in day:
+            fetched = self._fetch(date if date < today else "latest")
+            if fetched:
+                if date < today:  # курс текущего дня ещё может поменяться — не кешируем
+                    self.cache[date] = fetched
+                day = fetched
+        if day and day.get(cur):
+            return float(day[cur])
+        # ближайший известный курс
+        for d in sorted(self.cache, reverse=True):
+            if self.cache[d].get(cur):
+                return float(self.cache[d][cur])
+        raise RuntimeError(f"Нет курса {cur}->{self.base} на {date}")
+
+    def to_base(self, amount: float, date: str, cur: str) -> float:
+        return amount / self.get(date, cur)
+
+
+# --------------------------------------------------------------------------- #
+# Реклама: Windsor.ai
+# --------------------------------------------------------------------------- #
+
+def windsor(connector: str, fields: list, account: str, d_from: dt.date, d_to: dt.date) -> list:
+    params = {
+        "api_key": env("WINDSOR_API_KEY"),
+        "date_from": d_from.isoformat(),
+        "date_to": d_to.isoformat(),
+        "fields": ",".join(fields),
+        "select_accounts": account,
+    }
+    for attempt in range(4):
+        r = session.get(WINDSOR_URL.format(connector=connector), params=params, timeout=600)
+        if r.status_code == 429 or r.status_code >= 500:
+            time.sleep(10 * (attempt + 1))
+            continue
+        j = r.json()
+        if isinstance(j, dict) and j.get("error"):
+            raise RuntimeError(f"Windsor {connector}: {j['error']}")
+        r.raise_for_status()
+        return j.get("data", []) if isinstance(j, dict) else j
+    raise RuntimeError(f"Windsor {connector}: сервис недоступен")
+
+
+def fetch_ads(source: str, cfg: dict, d_from: dt.date, d_to: dt.date, rates: Rates) -> list:
+    connector = {"meta": "facebook", "google": "google_ads"}[source]
+    cur_field = {"meta": "account_currency", "google": "currency_code"}[source]
+    clicks_field = cfg.get("clicks_field", "clicks")
+    conv_fields = cfg.get("conversion_fields", {})
+    fields = sorted({"date", "account_id", "campaign", "spend", "impressions", "clicks",
+                     clicks_field, cur_field, *conv_fields.keys()})
+
+    rows = []
+    # Windsor стабильнее отдаёт большие диапазоны кусками
+    chunk = dt.timedelta(days=90)
+    start = d_from
+    while start <= d_to:
+        end = min(start + chunk - dt.timedelta(days=1), d_to)
+        log(f"  {source}: {start} … {end}")
+        rows += windsor(connector, fields, cfg["account_id"], start, end)
+        start = end + dt.timedelta(days=1)
+
+    norm = lambda s: str(s or "").replace("act_", "").replace("-", "")
+    want = norm(cfg["account_id"])
+    out = {}
+    for r in rows:
+        acc = norm(r.get("account_id"))
+        if acc and acc != want:
+            continue
+        date = str(r.get("date"))[:10]
+        camp = r.get("campaign") or "(без названия)"
+        cur = r.get(cur_field) or CONFIG["base_currency"]
+        key = (date, camp)
+        row = out.setdefault(key, {"d": date, "s": source, "c": camp, "sp": 0.0, "im": 0, "cl": 0,
+                                   "cv": 0.0, "x": {}})
+        row["sp"] += rates.to_base(num(r.get("spend")), date, cur)
+        row["im"] += int(num(r.get("impressions")))
+        row["cl"] += int(num(r.get(clicks_field)))
+        for f, label in conv_fields.items():
+            v = num(r.get(f))
+            row["cv"] += v
+            row["x"][label] = row["x"].get(label, 0) + v
+
+    result = []
+    for row in out.values():
+        if not (row["sp"] or row["im"] or row["cl"] or row["cv"]):
+            continue
+        row["sp"] = round(row["sp"], 4)
+        row["cv"] = round(row["cv"], 2)
+        row["x"] = {k: round(v, 2) for k, v in row["x"].items() if v}
+        if not row["x"]:
+            del row["x"]
+        result.append(row)
+    return result
+
+
+# --------------------------------------------------------------------------- #
+# Битрикс24
+# --------------------------------------------------------------------------- #
+
+def bx(method: str, params: dict) -> dict:
+    url = env("BITRIX_WEBHOOK_URL").rstrip("/") + f"/{method}.json"
+    for attempt in range(5):
+        r = session.post(url, json=params, timeout=120)
+        if r.status_code == 503 or (r.status_code == 400 and "QUERY_LIMIT_EXCEEDED" in r.text):
+            time.sleep(2 * (attempt + 1))
+            continue
+        j = r.json()
+        if "error" in j:
+            raise RuntimeError(f"Bitrix {method}: {j.get('error')} {j.get('error_description', '')}")
+        return j
+    raise RuntimeError(f"Bitrix {method}: превышен лимит запросов")
+
+
+def channel_of(deal: dict) -> str:
+    utm = (deal.get("UTM_SOURCE") or "").lower()
+    src = (deal.get("SOURCE_ID") or "").upper()
+    for ch, rule in CONFIG["bitrix"].get("channel_rules", {}).items():
+        if utm and any(tok.lower() in utm for tok in rule.get("utm_source", [])):
+            return ch
+        if src and src in [s.upper() for s in rule.get("source_id", [])]:
+            return ch
+    return "other"
+
+
+def fetch_bitrix(prev: dict, rates: Rates, full: bool) -> tuple:
+    deals = {} if full else {d["id"]: d for d in prev.get("deals", [])}
+    last_sync = None if full else prev.get("bitrix_synced_at")
+
+    flt = {}
+    if last_sync:
+        since = (dt.datetime.fromisoformat(last_sync) - dt.timedelta(days=2)).strftime("%Y-%m-%dT%H:%M:%S")
+        flt[">=DATE_MODIFY"] = since
+        log(f"  Битрикс24: сделки, изменённые с {since}")
+    else:
+        flt[">=DATE_CREATE"] = CONFIG["start_date"]
+        log(f"  Битрикс24: все сделки с {CONFIG['start_date']}")
+    cats = CONFIG["bitrix"].get("category_ids") or []
+    if cats:
+        flt["@CATEGORY_ID"] = cats
+
+    select = ["ID", "DATE_CREATE", "CLOSEDATE", "CLOSED", "STAGE_ID", "STAGE_SEMANTIC_ID",
+              "OPPORTUNITY", "CURRENCY_ID", "SOURCE_ID", "UTM_SOURCE", "UTM_CAMPAIGN", "CATEGORY_ID"]
+    last_id, n = 0, 0
+    while True:
+        j = bx("crm.deal.list", {"order": {"ID": "ASC"}, "filter": {**flt, ">ID": last_id},
+                                 "select": select, "start": -1})
+        batch = j.get("result", [])
+        if not batch:
+            break
+        for d in batch:
+            last_id = int(d["ID"])
+            created = (d.get("DATE_CREATE") or "")[:10]
+            closed = (d.get("CLOSEDATE") or "")[:10] if d.get("CLOSED") == "Y" else None
+            sem = d.get("STAGE_SEMANTIC_ID") or "P"
+            amount = num(d.get("OPPORTUNITY"))
+            cur = d.get("CURRENCY_ID") or CONFIG["base_currency"]
+            day_for_rate = closed or created
+            try:
+                amount_base = rates.to_base(amount, day_for_rate, cur) if amount else 0.0
+            except RuntimeError:
+                amount_base = 0.0
+            deals[last_id] = {
+                "id": last_id, "dc": created, "dz": closed, "st": sem, "sg": d.get("STAGE_ID"),
+                "am": round(amount_base, 2), "ch": channel_of(d),
+                "uc": d.get("UTM_CAMPAIGN") or None,
+            }
+            n += 1
+        if len(batch) < 50:
+            break
+        time.sleep(0.5)
+    log(f"  Битрикс24: получено {n} сделок, всего в базе {len(deals)}")
+
+    stages = {}
+    try:
+        st = bx("crm.status.list", {"order": {"SORT": "ASC"}})
+        for s in st.get("result", []):
+            if str(s.get("ENTITY_ID", "")).startswith("DEAL_STAGE"):
+                stages[s["STATUS_ID"]] = {"n": s.get("NAME"), "o": int(num(s.get("SORT")))}
+    except Exception as e:
+        log(f"  Битрикс24: не удалось получить стадии: {e}")
+        stages = prev.get("stages", {})
+
+    return sorted(deals.values(), key=lambda d: d["id"]), stages
+
+
+# --------------------------------------------------------------------------- #
+# main
+# --------------------------------------------------------------------------- #
+
+def main():
+    password = env("DASHBOARD_PASSWORD")
+    full = env("FULL_REFRESH").lower() in ("1", "true", "yes")
+    prev = {} if full else load_previous(password)
+    if prev and prev.get("base_currency") != CONFIG["base_currency"]:
+        log("Сменилась базовая валюта — полная перезагрузка")
+        prev, full = {}, True
+
+    today = dt.date.today()
+    start_date = dt.date.fromisoformat(CONFIG["start_date"])
+    rates = Rates(CONFIG["base_currency"], prev.get("rates", {}))
+    ads = prev.get("ads", [])
+    errors = []
+
+    for source in ("meta", "google"):
+        cfg = CONFIG.get(source, {})
+        if not cfg.get("enabled") or not cfg.get("account_id"):
+            continue
+        if not env("WINDSOR_API_KEY"):
+            log(f"{source}: нет WINDSOR_API_KEY — пропускаю")
+            continue
+        have = any(a["s"] == source for a in ads)
+        days = int(env("ADS_DAYS") or CONFIG.get("ads_refresh_days", 30))
+        d_from = start_date if (full or not have) else max(start_date, today - dt.timedelta(days=days))
+        log(f"{source}: загрузка {d_from} … {today}")
+        try:
+            fresh = fetch_ads(source, cfg, d_from, today, rates)
+        except Exception as e:
+            errors.append(f"{source}: {e}")
+            log(f"ОШИБКА {source}: {e}")
+            continue
+        lo = d_from.isoformat()
+        ads = [a for a in ads if not (a["s"] == source and a["d"] >= lo)] + fresh
+        log(f"{source}: {len(fresh)} строк")
+
+    deals, stages = prev.get("deals", []), prev.get("stages", {})
+    bitrix_synced = prev.get("bitrix_synced_at")
+    if CONFIG["bitrix"].get("enabled") and env("BITRIX_WEBHOOK_URL"):
+        try:
+            started = dt.datetime.now(dt.timezone.utc).replace(tzinfo=None).isoformat(timespec="seconds")
+            deals, stages = fetch_bitrix(prev, rates, full)
+            bitrix_synced = started
+        except Exception as e:
+            errors.append(f"bitrix: {e}")
+            log(f"ОШИБКА Битрикс24: {e}")
+    elif CONFIG["bitrix"].get("enabled"):
+        log("Битрикс24: нет BITRIX_WEBHOOK_URL — пропускаю")
+
+    ads.sort(key=lambda a: (a["d"], a["s"], a["c"]))
+    payload = {
+        "version": 1,
+        "project": CONFIG.get("project", "Rentacars"),
+        "base_currency": CONFIG["base_currency"],
+        "generated_at": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
+        "bitrix_synced_at": bitrix_synced,
+        "sources": {s: bool(CONFIG.get(s, {}).get("enabled")) for s in ("meta", "google")},
+        "conversion_labels": {s: list(CONFIG.get(s, {}).get("conversion_fields", {}).values())
+                              for s in ("meta", "google")},
+        "errors": errors,
+        "ads": ads,
+        "deals": deals,
+        "stages": stages,
+        "rates": rates.cache,
+    }
+
+    OUT_DIR.mkdir(parents=True, exist_ok=True)
+    if password:
+        (OUT_DIR / "data.enc.json").write_text(json.dumps(encrypt(payload, password)), encoding="utf-8")
+        (OUT_DIR / "data.json").unlink(missing_ok=True)
+        log("Записан docs/data/data.enc.json (зашифрован)")
+    else:
+        (OUT_DIR / "data.json").write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+        log("ВНИМАНИЕ: DASHBOARD_PASSWORD не задан — данные записаны без шифрования (docs/data/data.json)")
+
+    digest = hashlib.sha256(json.dumps(ads).encode()).hexdigest()[:12]
+    log(f"Готово: {len(ads)} строк рекламы, {len(deals)} сделок, контрольная сумма {digest}")
+    if errors and not ads and not deals:
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()

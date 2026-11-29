@@ -1,0 +1,151 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow">
+<title>Rentacars Дашборд</title>
+<link rel="stylesheet" href="styles.css">
+<script src="https://cdnjs.cloudflare.com/ajax/libs/Chart.js/4.4.1/chart.umd.min.js"></script>
+</head>
+<body>
+
+<!-- Экран входа -->
+<section id="lock" class="lock" hidden>
+  <form id="lock-form" class="lock-card">
+    <h1>Rentacars</h1>
+    <p class="muted">Дашборд рекламы и продаж. Введите пароль.</p>
+    <input id="lock-pass" type="password" autocomplete="current-password" placeholder="Пароль" required>
+    <label class="check"><input id="lock-remember" type="checkbox" checked> Запомнить на этом устройстве</label>
+    <button type="submit" class="btn primary">Открыть</button>
+    <p id="lock-error" class="error" hidden></p>
+    <button type="button" id="lock-demo" class="link">Посмотреть на демо-данных</button>
+  </form>
+</section>
+
+<main id="app" hidden>
+  <header class="top">
+    <div>
+      <h1>Rentacars <span class="muted">· реклама и продажи</span></h1>
+      <p id="updated" class="muted small"></p>
+    </div>
+    <div class="top-actions">
+      <span id="demo-badge" class="badge" hidden>Демо-данные</span>
+      <button id="btn-csv" class="btn">Скачать CSV</button>
+      <button id="btn-logout" class="btn">Выйти</button>
+    </div>
+  </header>
+
+  <p id="errors" class="banner" hidden></p>
+
+  <!-- Фильтры -->
+  <section class="filters card">
+    <div class="filter-group">
+      <span class="label">Период</span>
+      <div class="presets" id="presets">
+        <button data-p="today">Сегодня</button>
+        <button data-p="yesterday">Вчера</button>
+        <button data-p="7d">7 дней</button>
+        <button data-p="30d">30 дней</button>
+        <button data-p="month">Этот месяц</button>
+        <button data-p="prev_month">Прошлый месяц</button>
+        <button data-p="year">Этот год</button>
+      </div>
+      <div class="dates">
+        <input type="date" id="from"> <span>—</span> <input type="date" id="to">
+      </div>
+    </div>
+    <div class="filter-group">
+      <span class="label">Сравнить с</span>
+      <select id="cmp-mode">
+        <option value="none">Без сравнения</option>
+        <option value="prev" selected>Предыдущим периодом</option>
+        <option value="week">Тем же периодом неделю назад</option>
+        <option value="month">Тем же периодом месяц назад</option>
+        <option value="year">Тем же периодом год назад</option>
+        <option value="custom">Своим периодом…</option>
+      </select>
+      <div class="dates" id="cmp-dates">
+        <input type="date" id="cmp-from"> <span>—</span> <input type="date" id="cmp-to">
+      </div>
+    </div>
+    <div class="filter-group">
+      <span class="label">Канал</span>
+      <select id="channel">
+        <option value="all">Все каналы</option>
+        <option value="meta">Meta Ads</option>
+        <option value="google">Google Ads</option>
+      </select>
+    </div>
+  </section>
+
+  <p id="period-caption" class="caption"></p>
+
+  <!-- KPI -->
+  <h2>Реклама</h2>
+  <section class="kpis" id="kpi-ads"></section>
+  <h2>Сделки Битрикс24</h2>
+  <section class="kpis" id="kpi-crm"></section>
+
+  <!-- График -->
+  <section class="card">
+    <div class="card-head">
+      <h3 id="chart-title">Динамика</h3>
+      <div class="controls">
+        <select id="chart-metric"></select>
+        <div class="seg" id="gran">
+          <button data-g="day" class="on">Дни</button>
+          <button data-g="week">Недели</button>
+          <button data-g="month">Месяцы</button>
+        </div>
+      </div>
+    </div>
+    <div class="legend" id="chart-legend"></div>
+    <div class="chart-wrap"><canvas id="chart"></canvas></div>
+  </section>
+
+  <!-- По каналам -->
+  <section class="card">
+    <div class="card-head"><h3>По каналам</h3></div>
+    <div class="table-wrap"><table id="t-channels"></table></div>
+  </section>
+
+  <!-- По кампаниям -->
+  <section class="card">
+    <div class="card-head">
+      <h3>По кампаниям</h3>
+      <input type="search" id="camp-search" placeholder="Поиск кампании">
+    </div>
+    <div class="table-wrap"><table id="t-campaigns" class="sortable"></table></div>
+  </section>
+
+  <!-- Сделки -->
+  <section class="grid-2">
+    <div class="card">
+      <div class="card-head"><h3>Сделки по источникам</h3></div>
+      <div class="table-wrap"><table id="t-deals"></table></div>
+      <p class="muted small">Источник определяется по UTM_SOURCE / источнику сделки (настраивается в config.json).
+        «Новые» — созданы в периоде; «Успешные» и «Выручка» — закрыты успешно в периоде.</p>
+    </div>
+    <div class="card">
+      <div class="card-head"><h3>Стадии новых сделок</h3></div>
+      <div id="stages" class="bars"></div>
+    </div>
+  </section>
+
+  <!-- По дням -->
+  <section class="card">
+    <div class="card-head"><h3>По дням</h3></div>
+    <div class="table-wrap"><table id="t-days"></table></div>
+  </section>
+
+  <footer class="muted small">
+    Расход приведён к одной валюте по курсу дня. CPC = расход / клики, CR = конверсии / клики,
+    стоимость конверсии = расход / конверсии, ДРР = расход / выручка.
+  </footer>
+</main>
+
+<div id="tooltip" class="tooltip" hidden></div>
+<script src="app.js"></script>
+</body>
+</html>

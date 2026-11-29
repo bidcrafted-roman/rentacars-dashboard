@@ -1,0 +1,66 @@
+name: Обновление дашборда
+
+on:
+  schedule:
+    # каждые 3 часа (UTC). 01:00 UTC = 06:00 Алматы
+    - cron: "0 1-22/3 * * *"
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      ads_days:
+        description: "Сколько последних дней рекламы перезагрузить"
+        default: "30"
+      full_refresh:
+        description: "Полная перезагрузка всей истории (true/false)"
+        default: "false"
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - id: pages
+        uses: actions/configure-pages@v5
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - run: pip install -r requirements.txt
+
+      - name: Сбор данных (Meta, Google Ads, Битрикс24)
+        env:
+          WINDSOR_API_KEY: ${{ secrets.WINDSOR_API_KEY }}
+          BITRIX_WEBHOOK_URL: ${{ secrets.BITRIX_WEBHOOK_URL }}
+          DASHBOARD_PASSWORD: ${{ secrets.DASHBOARD_PASSWORD }}
+          PREV_DATA_URL: ${{ steps.pages.outputs.base_url }}/data/data.enc.json
+          ADS_DAYS: ${{ github.event.inputs.ads_days }}
+          FULL_REFRESH: ${{ github.event.inputs.full_refresh }}
+          TZ: Asia/Almaty
+        run: python scripts/fetch_data.py
+
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: docs
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4

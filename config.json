@@ -1,0 +1,40 @@
+{
+  "project": "Rentacars",
+  "base_currency": "USD",
+  "start_date": "2025-01-01",
+  "ads_refresh_days": 30,
+
+  "meta": {
+    "enabled": true,
+    "account_id": "340120291949079",
+    "clicks_field": "link_clicks",
+    "conversion_fields": {
+      "actions_lead": "Лиды",
+      "actions_onsite_conversion_messaging_conversation_started_7d": "Переписки"
+    }
+  },
+
+  "google": {
+    "enabled": true,
+    "account_id": "891-390-9488",
+    "clicks_field": "clicks",
+    "conversion_fields": {
+      "conversions": "Конверсии"
+    }
+  },
+
+  "bitrix": {
+    "enabled": true,
+    "category_ids": [],
+    "channel_rules": {
+      "meta": {
+        "utm_source": ["facebook", "fb", "instagram", "ig", "meta"],
+        "source_id": []
+      },
+      "google": {
+        "utm_source": ["google", "gads", "adwords"],
+        "source_id": []
+      }
+    }
+  }
+}
