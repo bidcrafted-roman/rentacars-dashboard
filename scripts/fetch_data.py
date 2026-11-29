@@ -261,8 +261,17 @@ def fetch_ads(source: str, cfg: dict, d_from: dt.date, d_to: dt.date, rates: Rat
 # Битрикс24
 # --------------------------------------------------------------------------- #
 
+def bitrix_base() -> str:
+    base = env("BITRIX_WEBHOOK_URL").strip().strip('"\'').rstrip("/")
+    if base and not base.lower().startswith("http"):
+        base = "https://" + base
+    if "/rest/" not in base:
+        raise RuntimeError("BITRIX_WEBHOOK_URL должен быть адресом вебхука вида https://<портал>/rest/<id>/<токен>/")
+    return base
+
+
 def bx(method: str, params: dict) -> dict:
-    url = env("BITRIX_WEBHOOK_URL").rstrip("/") + f"/{method}.json"
+    url = bitrix_base() + f"/{method}.json"
     for attempt in range(5):
         r = session.post(url, json=params, timeout=120)
         if r.status_code == 503 or (r.status_code == 400 and "QUERY_LIMIT_EXCEEDED" in r.text):
