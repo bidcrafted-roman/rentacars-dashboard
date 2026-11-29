@@ -286,9 +286,12 @@ def bx(method: str, params: dict) -> dict:
 
 def channel_of(deal: dict) -> str:
     utm = (deal.get("UTM_SOURCE") or "").lower()
+    medium = (deal.get("UTM_MEDIUM") or "").lower()
     src = (deal.get("SOURCE_ID") or "").upper()
     for ch, rule in CONFIG["bitrix"].get("channel_rules", {}).items():
-        if utm and any(tok.lower() in utm for tok in rule.get("utm_source", [])):
+        if medium and medium in [m.lower() for m in rule.get("utm_medium_exclude", [])]:
+            pass  # органика/переходы с того же сайта — не реклама
+        elif utm and any(tok.lower() in utm for tok in rule.get("utm_source", [])):
             return ch
         if src and src in [s.upper() for s in rule.get("source_id", [])]:
             return ch
@@ -312,7 +315,7 @@ def fetch_bitrix(prev: dict, rates: Rates, full: bool) -> tuple:
         flt["@CATEGORY_ID"] = cats
 
     select = ["ID", "DATE_CREATE", "CLOSEDATE", "CLOSED", "STAGE_ID", "STAGE_SEMANTIC_ID",
-              "OPPORTUNITY", "CURRENCY_ID", "SOURCE_ID", "UTM_SOURCE", "UTM_CAMPAIGN", "CATEGORY_ID"]
+              "OPPORTUNITY", "CURRENCY_ID", "SOURCE_ID", "UTM_SOURCE", "UTM_MEDIUM", "UTM_CAMPAIGN", "CATEGORY_ID"]
     last_id, n = 0, 0
     while True:
         j = bx("crm.deal.list", {"order": {"ID": "ASC"}, "filter": {**flt, ">ID": last_id},

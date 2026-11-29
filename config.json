@@ -30,11 +30,13 @@
     "channel_rules": {
       "meta": {
         "utm_source": ["facebook", "fb", "instagram", "ig", "meta"],
+        "utm_medium_exclude": ["organic", "referral", "none", "social"],
         "source_id": ["UC_ILVHVQ"],
         "_source_names": "UC_ILVHVQ — Instagram Ads"
       },
       "google": {
         "utm_source": ["google", "gads", "adwords"],
+        "utm_medium_exclude": ["organic", "referral", "none"],
         "source_id": ["UC_PPUNRT"],
         "_source_names": "UC_PPUNRT — Google Ads"
       }

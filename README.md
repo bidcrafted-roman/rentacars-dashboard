@@ -57,6 +57,8 @@
 - `bitrix.category_ids` — ID воронок Битрикс24, если нужны не все (например `[0]`);
 - `bitrix.channel_rules` — как определить канал сделки: по подстроке в `UTM_SOURCE` или по `SOURCE_ID` (источнику сделки).
   Если в сделках нет UTM-меток, добавьте ID источников, например `"source_id": ["UC_ABC123"]`.
+  `utm_medium_exclude` отсекает неплатный трафик с той же меткой (например, `utm_source=google&utm_medium=organic`).
+  Сейчас: Meta — источник «Instagram Ads» (UC_ILVHVQ) или UTM facebook/instagram; Google — источник «Google Ads» (UC_PPUNRT) или UTM google (кроме organic).
 
 После изменения `config.json` запустите workflow с `full_refresh = true`, чтобы пересчитать историю.
 
