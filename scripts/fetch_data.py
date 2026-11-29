@@ -338,6 +338,7 @@ def fetch_bitrix(prev: dict, rates: Rates, full: bool) -> tuple:
             deals[last_id] = {
                 "id": last_id, "dc": created, "dz": closed, "st": sem, "sg": d.get("STAGE_ID"),
                 "am": round(amount_base, 2), "ch": channel_of(d),
+                "cat": int(num(d.get("CATEGORY_ID"))),
                 "uc": d.get("UTM_CAMPAIGN") or None,
             }
             n += 1
@@ -356,7 +357,31 @@ def fetch_bitrix(prev: dict, rates: Rates, full: bool) -> tuple:
         log(f"  Битрикс24: не удалось получить стадии: {e}")
         stages = prev.get("stages", {})
 
-    return sorted(deals.values(), key=lambda d: d["id"]), stages
+    categories = fetch_categories(prev)
+    return sorted(deals.values(), key=lambda d: d["id"]), stages, categories
+
+
+def fetch_categories(prev: dict) -> dict:
+    """Названия воронок сделок: {id: name}."""
+    cats = {}
+    try:
+        j = bx("crm.category.list", {"entityTypeId": 2})
+        for c in (j.get("result") or {}).get("categories", []):
+            cats[str(c["id"])] = c.get("name") or f"Воронка {c['id']}"
+    except Exception:
+        try:
+            for c in bx("crm.dealcategory.list", {}).get("result", []):
+                cats[str(c["ID"])] = c.get("NAME") or f"Воронка {c['ID']}"
+            default = bx("crm.dealcategory.default.get", {}).get("result") or {}
+            cats["0"] = default.get("NAME") or "Общая"
+        except Exception as e:
+            log(f"  Битрикс24: не удалось получить воронки: {e}")
+            return prev.get("categories", {})
+    allowed = [str(c) for c in CONFIG["bitrix"].get("category_ids") or []]
+    if allowed:
+        cats = {k: v for k, v in cats.items() if k in allowed}
+    log(f"  Битрикс24: воронки {', '.join(cats.values())}")
+    return cats
 
 
 # --------------------------------------------------------------------------- #
@@ -398,12 +423,15 @@ def main():
         ads = [a for a in ads if not (a["s"] == source and a["d"] >= lo)] + fresh
         log(f"{source}: {len(fresh)} строк")
 
-    deals, stages = prev.get("deals", []), prev.get("stages", {})
+    deals, stages, categories = prev.get("deals", []), prev.get("stages", {}), prev.get("categories", {})
     bitrix_synced = prev.get("bitrix_synced_at")
+    if deals and any("cat" not in d for d in deals):
+        log("Битрикс24: в сохранённых сделках нет воронки — перезагружаю все сделки")
+        prev = {**prev, "deals": [], "bitrix_synced_at": None}
     if CONFIG["bitrix"].get("enabled") and env("BITRIX_WEBHOOK_URL"):
         try:
             started = dt.datetime.now(dt.timezone.utc).replace(tzinfo=None).isoformat(timespec="seconds")
-            deals, stages = fetch_bitrix(prev, rates, full)
+            deals, stages, categories = fetch_bitrix(prev, rates, full)
             bitrix_synced = started
         except Exception as e:
             errors.append(f"bitrix: {e}")
@@ -425,6 +453,7 @@ def main():
         "ads": ads,
         "deals": deals,
         "stages": stages,
+        "categories": categories,
         "rates": rates.cache,
     }
 

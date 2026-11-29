@@ -77,6 +77,10 @@
         <option value="google">Google Ads</option>
       </select>
     </div>
+    <div class="filter-group" id="pipeline-group">
+      <span class="label">Воронка</span>
+      <select id="pipeline"><option value="all">Все воронки</option></select>
+    </div>
   </section>
 
   <p id="period-caption" class="caption"></p>
@@ -117,6 +121,14 @@
       <input type="search" id="camp-search" placeholder="Поиск кампании">
     </div>
     <div class="table-wrap"><table id="t-campaigns" class="sortable"></table></div>
+  </section>
+
+  <!-- По воронкам -->
+  <section class="card" id="pipelines-card">
+    <div class="card-head"><h3>По воронкам</h3></div>
+    <div class="table-wrap"><table id="t-pipelines"></table></div>
+    <p class="muted small">«Новые» — созданы в периоде; «Успешные», «Проваленные» и «Выручка» — закрыты в периоде.
+      Конверсия в продажу = успешные / новые за тот же период. Щелчок по строке включает фильтр по воронке.</p>
   </section>
 
   <!-- Сделки -->

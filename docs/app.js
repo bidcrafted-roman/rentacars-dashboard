@@ -94,7 +94,7 @@ const S = {
   data: null, demo: false,
   from: null, to: null, preset: '7d',
   cmp: 'prev', cmpFrom: null, cmpTo: null,
-  channel: 'all', metric: 'sp', gran: 'day',
+  channel: 'all', pipeline: 'all', metric: 'sp', gran: 'day',
   sort: { key: 'sp', dir: -1 }, search: '',
 };
 let IDX = null;
@@ -118,6 +118,9 @@ function buildIndex(data) {
 }
 
 const chMatch = (ch, filter) => filter === 'all' ? true : ch === filter;
+const catOk = (x, pl = S.pipeline) => pl === 'all' || String(x.cat) === pl;
+let PIPELINES = []; // [[id, name]]
+const pipelineName = (id) => (PIPELINES.find(([k]) => k === String(id)) || [null, `Воронка ${id}`])[1];
 const adDeal = (ch, filter) => filter === 'all' ? (ch === 'meta' || ch === 'google') : ch === filter;
 
 /** Все метрики за период по каналу (all | meta | google). */
@@ -134,12 +137,13 @@ function metricsFor(from, to, channel = S.channel) {
     }
     const cr = IDX.dc.get(d);
     if (cr) for (const x of cr) {
+      if (!catOk(x)) continue;
       a.dla++;
       if (adDeal(x.ch, channel)) a.dl++;
     }
     const cz = IDX.dz.get(d);
     if (cz) for (const x of cz) {
-      if (!adDeal(x.ch, channel)) continue;
+      if (!catOk(x) || !adDeal(x.ch, channel)) continue;
       if (x.st === 'S') { a.dw++; a.rev += x.am || 0; }
       else if (x.st === 'F') a.df++;
     }
@@ -205,6 +209,7 @@ function readHash() {
   if (h.get('cmp')) S.cmp = h.get('cmp');
   if (re.test(h.get('cf') || '') && re.test(h.get('ct') || '')) { S.cmpFrom = h.get('cf'); S.cmpTo = h.get('ct'); }
   if (h.get('ch')) S.channel = h.get('ch');
+  S.pipeline = h.get('pl') || 'all';
   if (h.get('m') && METRICS[h.get('m')]) S.metric = h.get('m');
   if (h.get('g')) S.gran = h.get('g');
 }
@@ -214,6 +219,7 @@ function writeHash() {
   h.set('cmp', S.cmp);
   if (S.cmp === 'custom') { h.set('cf', S.cmpFrom); h.set('ct', S.cmpTo); }
   if (S.channel !== 'all') h.set('ch', S.channel);
+  if (S.pipeline !== 'all') h.set('pl', S.pipeline);
   h.set('m', S.metric); h.set('g', S.gran);
   if (S.demo) h.set('demo', '1');
   history.replaceState(null, '', '#' + h.toString());
@@ -235,12 +241,15 @@ function render() {
   $('#cmp-from').disabled = $('#cmp-to').disabled = S.cmp !== 'custom';
   $('#cmp-from').value = cf || ''; $('#cmp-to').value = ct || '';
   $('#channel').value = S.channel;
+  if (S.pipeline !== 'all' && !PIPELINES.some(([id]) => id === S.pipeline)) S.pipeline = 'all';
+  $('#pipeline').value = S.pipeline;
   $$('#gran button').forEach((b) => b.classList.toggle('on', b.dataset.g === S.gran));
 
   const L = daysBetween(S.from, S.to);
   let cap = `${fmtRange(S.from, S.to)} · ${daysWord(L)}`;
   if (hasCmp) cap += `  ·  сравнение: ${fmtRange(cf, ct)} · ${daysWord(daysBetween(cf, ct))}`;
   if (S.channel !== 'all') cap += `  ·  ${CH_NAME[S.channel]}`;
+  if (S.pipeline !== 'all') cap += `  ·  воронка «${pipelineName(S.pipeline)}» (влияет на сделки, не на рекламу)`;
   $('#period-caption').textContent = cap;
 
   const cur = metricsFor(S.from, S.to);
@@ -251,6 +260,7 @@ function render() {
   renderChart(cf, ct, hasCmp);
   renderChannels(cf, ct, hasCmp);
   renderCampaigns(cf, ct, hasCmp);
+  renderPipelines(cf, ct, hasCmp);
   renderDeals(cf, ct, hasCmp);
   renderStages();
   renderDays();
@@ -422,8 +432,9 @@ function dealStats(from, to) {
   for (const ch of ['meta', 'google', 'other']) out[ch] = { n: 0, p: 0, w: 0, f: 0, rev: 0 };
   if (!from || !to) return out;
   for (const d of eachDay(from, to)) {
-    for (const x of IDX.dc.get(d) || []) { const o = out[x.ch] || out.other; o.n++; if (x.st === 'P') o.p++; }
+    for (const x of IDX.dc.get(d) || []) { if (!catOk(x)) continue; const o = out[x.ch] || out.other; o.n++; if (x.st === 'P') o.p++; }
     for (const x of IDX.dz.get(d) || []) {
+      if (!catOk(x)) continue;
       const o = out[x.ch] || out.other;
       if (x.st === 'S') { o.w++; o.rev += x.am || 0; } else if (x.st === 'F') o.f++;
     }
@@ -454,24 +465,78 @@ function renderDeals(cf, ct, hasCmp) {
 }
 
 function renderStages() {
-  const counts = new Map();
+  // при «Все воронки» одинаковые по названию стадии разных воронок складываются
+  const st = S.data.stages || {};
+  const groups = new Map();
   let total = 0;
   for (const d of eachDay(S.from, S.to)) {
     for (const x of IDX.dc.get(d) || []) {
-      if (!adDeal(x.ch, S.channel)) continue;
-      counts.set(x.sg, (counts.get(x.sg) || 0) + 1);
+      if (!catOk(x) || !adDeal(x.ch, S.channel)) continue;
+      const name = st[x.sg]?.n || x.sg;
+      const key = S.pipeline === 'all' ? name : x.sg;
+      let g = groups.get(key);
+      if (!g) groups.set(key, g = { name, n: 0, o: st[x.sg]?.o ?? 9999, won: x.st === 'S', fail: x.st === 'F' });
+      g.n++; g.o = Math.min(g.o, st[x.sg]?.o ?? 9999);
       total++;
     }
   }
-  const st = S.data.stages || {};
-  const list = [...counts.entries()].sort((a, b) => (st[a[0]]?.o ?? 9999) - (st[b[0]]?.o ?? 9999));
-  const max = Math.max(1, ...counts.values());
-  const won = new Set(S.data.deals.filter((d) => d.st === 'S').map((d) => d.sg));
-  $('#stages').innerHTML = list.length ? list.map(([id, n]) => `
-    <div class="bar-row" title="${esc(id)}"><span>${esc(st[id]?.n || id)}</span>
-      <div class="track"><div class="fill ${won.has(id) ? 'won' : ''}" style="width:${(n / max) * 100}%"></div></div>
-      <span class="n">${fmt(n)} · ${fmt(n / total, 'pct')}</span></div>`).join('')
+  const list = [...groups.values()].sort((a, b) => (a.won - b.won) || (a.fail - b.fail) || (a.o - b.o));
+  const max = Math.max(1, ...list.map((g) => g.n));
+  $('#stages').innerHTML = list.length ? list.map((g) => `
+    <div class="bar-row"><span>${esc(g.name)}</span>
+      <div class="track"><div class="fill ${g.won ? 'won' : ''}" style="width:${(g.n / max) * 100}%"></div></div>
+      <span class="n">${fmt(g.n)} · ${fmt(g.n / total, 'pct')}</span></div>`).join('')
     : '<p class="muted">Нет сделок из рекламы за период</p>';
+}
+
+function pipelineStats(from, to) {
+  const out = new Map();
+  const get = (id) => {
+    let o = out.get(id);
+    if (!o) out.set(id, o = { n: 0, meta: 0, google: 0, p: 0, w: 0, f: 0, rev: 0 });
+    return o;
+  };
+  if (!from || !to) return out;
+  for (const d of eachDay(from, to)) {
+    for (const x of IDX.dc.get(d) || []) {
+      const o = get(String(x.cat));
+      o.n++;
+      if (x.ch === 'meta') o.meta++; else if (x.ch === 'google') o.google++;
+      if (x.st === 'P') o.p++;
+    }
+    for (const x of IDX.dz.get(d) || []) {
+      const o = get(String(x.cat));
+      if (x.st === 'S') { o.w++; o.rev += x.am || 0; } else if (x.st === 'F') o.f++;
+    }
+  }
+  for (const o of out.values()) { o.cnv = o.n ? o.w / o.n : null; o.avg = o.w ? o.rev / o.w : null; }
+  return out;
+}
+function renderPipelines(cf, ct, hasCmp) {
+  const card = $('#pipelines-card');
+  if (PIPELINES.length < 2) { card.hidden = true; return; }
+  card.hidden = false;
+  const cur = pipelineStats(S.from, S.to), prev = hasCmp ? pipelineStats(cf, ct) : new Map();
+  const cols = [
+    ['n', 'Новые сделки', 'int', 1], ['meta', 'Из Meta Ads', 'int', 1], ['google', 'Из Google Ads', 'int', 1],
+    ['p', 'Из них в работе', 'int', 0], ['w', 'Успешные', 'int', 1], ['f', 'Проваленные', 'int', -1],
+    ['rev', 'Выручка', 'money', 1], ['avg', 'Средний чек', 'money', 1], ['cnv', 'Конверсия в продажу', 'pct', 1],
+  ];
+  const keyFor = (dir) => (dir > 0 ? 'dl' : dir < 0 ? 'cpd' : 'sp');
+  const td = (c, p, [k, , type, dir]) => `<td>${fmt(c[k], type)}${hasCmp ? `<span class="sub">${deltaHtml(c[k], p[k], keyFor(dir))}</span>` : ''}</td>`;
+  const empty = { n: 0, meta: 0, google: 0, p: 0, w: 0, f: 0, rev: 0, cnv: null, avg: null };
+  const head = `<thead><tr><th>Воронка</th>${cols.map((c) => `<th>${c[1]}</th>`).join('')}</tr></thead>`;
+  const tot = { ...empty }, ptot = { ...empty };
+  const ids = PIPELINES.map(([id]) => id);
+  for (const id of cur.keys()) if (!ids.includes(id)) ids.push(id);
+  const rows = ids.map((id) => {
+    const c = cur.get(id) || empty, p = prev.get(id) || empty;
+    for (const k of ['n', 'meta', 'google', 'p', 'w', 'f', 'rev']) { tot[k] += c[k]; ptot[k] += p[k]; }
+    return `<tr data-pl="${esc(id)}" class="${S.pipeline === id ? 'selected' : ''}" title="Показать только эту воронку"><td>${esc(pipelineName(id))}</td>${cols.map((col) => td(c, p, col)).join('')}</tr>`;
+  });
+  for (const o of [tot, ptot]) { o.cnv = o.n ? o.w / o.n : null; o.avg = o.w ? o.rev / o.w : null; }
+  rows.push(`<tr class="total"><td>Итого</td>${cols.map((col) => td(tot, ptot, col)).join('')}</tr>`);
+  $('#t-pipelines').innerHTML = head + '<tbody>' + rows.join('') + '</tbody>';
 }
 
 function daysRows() {
@@ -548,6 +613,12 @@ function start(data, demo = false) {
   $('#errors').hidden = !errs.length;
   $('#errors').textContent = errs.length ? 'При последнем обновлении были ошибки: ' + errs.join('; ') : '';
   $('#chart-metric').innerHTML = Object.entries(METRICS).map(([k, m]) => `<option value="${k}">${m.name}</option>`).join('');
+  // воронки: из справочника + все, что встречаются в сделках
+  const cats = { ...(data.categories || {}) };
+  for (const d of data.deals) if (d.cat !== undefined && !(String(d.cat) in cats)) cats[String(d.cat)] = `Воронка ${d.cat}`;
+  PIPELINES = Object.entries(cats).sort((a, b) => a[1].localeCompare(b[1], 'ru'));
+  $('#pipeline').innerHTML = '<option value="all">Все воронки</option>' + PIPELINES.map(([id, n]) => `<option value="${esc(id)}">${esc(n)}</option>`).join('');
+  $('#pipeline-group').hidden = PIPELINES.length < 2;
   readHash();
   render();
 }
@@ -606,11 +677,14 @@ function bindUi() {
   $('#cmp-from').addEventListener('change', onCmpDate);
   $('#cmp-to').addEventListener('change', onCmpDate);
   $('#channel').addEventListener('change', (e) => { S.channel = e.target.value; render(); });
+  $('#pipeline').addEventListener('change', (e) => { S.pipeline = e.target.value; render(); });
   $('#chart-metric').addEventListener('change', (e) => { S.metric = e.target.value; render(); });
   $('#gran').addEventListener('click', (e) => { const g = e.target.closest('button')?.dataset.g; if (g) { S.gran = g; render(); } });
   document.addEventListener('click', (e) => {
     const k = e.target.closest('.kpi')?.dataset.k;
     if (k) { S.metric = k; render(); $('#chart').scrollIntoView({ behavior: 'smooth', block: 'center' }); }
+    const pl = e.target.closest('#t-pipelines tr[data-pl]')?.dataset.pl;
+    if (pl) { S.pipeline = S.pipeline === pl ? 'all' : pl; render(); }
     const th = e.target.closest('#t-campaigns th[data-sort]');
     if (th) {
       const key = th.dataset.sort;
@@ -667,7 +741,8 @@ function demoData() {
             if (r < 0.42) { st = 'S'; sg = 'WON'; } else if (r < 0.75) { st = 'F'; sg = 'LOSE'; }
             if (st !== 'P') { dz = addDays(d, lag); if (dz > end) { dz = null; st = 'P'; sg = 'PREPARATION'; } }
           }
-          deals.push({ id: id++, dc: d, dz, st, sg, am: st === 'S' ? Math.round(180 + rnd() * 900) : 0, ch: s });
+          const cat = /shymkent/i.test(c) ? 3 : /astana/i.test(c) ? 5 : rnd() < 0.8 ? 2 : rnd() < 0.5 ? 3 : 5;
+          deals.push({ id: id++, dc: d, dz, st, sg, am: st === 'S' ? Math.round(180 + rnd() * 900) : 0, ch: s, cat });
         }
       }
     }
@@ -676,12 +751,13 @@ function demoData() {
     for (let i = 0; i < other; i++) {
       const st = rnd() < 0.45 ? 'S' : 'F';
       const dz = addDays(d, Math.floor(rnd() * 4));
-      deals.push({ id: id++, dc: d, dz: dz > end ? null : dz, st: dz > end ? 'P' : st, sg: dz > end ? 'NEW' : st === 'S' ? 'WON' : 'LOSE', am: st === 'S' && dz <= end ? Math.round(200 + rnd() * 800) : 0, ch: 'other' });
+      deals.push({ id: id++, dc: d, dz: dz > end ? null : dz, st: dz > end ? 'P' : st, sg: dz > end ? 'NEW' : st === 'S' ? 'WON' : 'LOSE', am: st === 'S' && dz <= end ? Math.round(200 + rnd() * 800) : 0, ch: 'other', cat: rnd() < 0.7 ? 2 : rnd() < 0.5 ? 3 : 5 });
     }
   }
   return {
     version: 1, project: 'Rentacars', base_currency: 'USD', generated_at: new Date().toISOString(),
     sources: { meta: true, google: true }, errors: [], ads, deals, stages,
+    categories: { 2: 'Отдел продаж Алматы', 3: 'Отдел продаж Шымкент', 5: 'Отдел продаж Астана' },
   };
 }
 

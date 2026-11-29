@@ -135,6 +135,9 @@ table.sortable th.sorted::after { content: " ▾"; }
 table.sortable th.sorted.asc::after { content: " ▴"; }
 tbody tr:hover { background: var(--hover); }
 tr.total td { font-weight: 650; border-top: 1px solid var(--axis); }
+#t-pipelines tbody tr[data-pl] { cursor: pointer; }
+tr.selected td { background: var(--hover); }
+tr.selected td:first-child { box-shadow: inset 3px 0 0 var(--accent); }
 td .sub { display: block; font-size: 11px; }
 td .dot, .legend .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 6px; vertical-align: 1px; }
 td.name { max-width: 340px; overflow: hidden; text-overflow: ellipsis; }
