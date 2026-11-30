@@ -21,6 +21,7 @@ import gzip
 import hashlib
 import json
 import os
+import re
 import sys
 import time
 from pathlib import Path
@@ -41,6 +42,7 @@ RATES_URLS = [
     "https://{date}.currency-api.pages.dev/v1/currencies/{base}.min.json",
 ]
 
+WARNINGS = []  # некритичные проблемы — показываются в дашборде
 session = requests.Session()
 session.headers["User-Agent"] = "rentacars-dashboard/1.0"
 
@@ -302,7 +304,53 @@ def channel_of(deal: dict) -> str:
     return "other"
 
 
+def resolve_revenue_field() -> str:
+    """Код поля сделки, из которого берётся выручка. В config можно указать код (UF_CRM_…) или название поля."""
+    want = str(CONFIG["bitrix"].get("revenue_field") or "OPPORTUNITY").strip()
+    if want.upper() == "OPPORTUNITY" or want.upper().startswith("UF_"):
+        return "OPPORTUNITY" if want.upper() == "OPPORTUNITY" else want
+    norm = lambda s: " ".join(str(s or "").lower().replace("ё", "е").split())
+    target = norm(want)
+    try:
+        fields = bx("crm.deal.fields", {}).get("result", {})
+    except Exception as e:
+        WARNINGS.append(f"bitrix: не удалось получить поля сделки ({e}) — выручка из «Сумма»")
+        return "OPPORTUNITY"
+    labels = {code: {norm(f.get(k)) for k in ("formLabel", "listLabel", "filterLabel", "title")} - {""}
+              for code, f in fields.items()}
+    found = [c for c, ls in labels.items() if target in ls] or \
+            [c for c, ls in labels.items() if any(target in l for l in ls)]
+    if not found:
+        WARNINGS.append(f"bitrix: в сделках нет поля «{want}» — выручка из «Сумма»")
+        return "OPPORTUNITY"
+    code = found[0]
+    log(f"  Битрикс24: выручка из поля «{want}» ({code}, тип {fields[code].get('type')})")
+    return code
+
+
+def parse_money(value, default_cur: str) -> tuple:
+    """'15000|KZT', '15 000,50', 15000 → (сумма, валюта)."""
+    if isinstance(value, list):
+        value = value[0] if value else None
+    if value in (None, "", False):
+        return 0.0, default_cur
+    s, cur = str(value), default_cur
+    if "|" in s:
+        s, cur = s.split("|", 1)
+        cur = (cur or default_cur).strip().upper()
+    s = s.replace(" ", "").replace(" ", "").replace(",", ".")
+    try:
+        return float(s), cur
+    except ValueError:
+        m = re.search(r"-?\d+(?:\.\d+)?", s)
+        return (float(m.group()) if m else 0.0), cur
+
+
 def fetch_bitrix(prev: dict, rates: Rates, full: bool) -> tuple:
+    rev_field = resolve_revenue_field()
+    if not full and prev.get("deals") and prev.get("revenue_field") != rev_field:
+        log(f"  Битрикс24: сменилось поле выручки ({prev.get('revenue_field') or 'OPPORTUNITY'} → {rev_field}) — перезагружаю все сделки")
+        full = True
     deals = {} if full else {d["id"]: d for d in prev.get("deals", [])}
     last_sync = None if full else prev.get("bitrix_synced_at")
 
@@ -320,6 +368,8 @@ def fetch_bitrix(prev: dict, rates: Rates, full: bool) -> tuple:
 
     select = ["ID", "DATE_CREATE", "CLOSEDATE", "CLOSED", "STAGE_ID", "STAGE_SEMANTIC_ID",
               "OPPORTUNITY", "CURRENCY_ID", "SOURCE_ID", "UTM_SOURCE", "UTM_MEDIUM", "UTM_CAMPAIGN", "CATEGORY_ID"]
+    if rev_field not in select:
+        select.append(rev_field)
     last_id, n = 0, 0
     while True:
         j = bx("crm.deal.list", {"order": {"ID": "ASC"}, "filter": {**flt, ">ID": last_id},
@@ -332,8 +382,7 @@ def fetch_bitrix(prev: dict, rates: Rates, full: bool) -> tuple:
             created = (d.get("DATE_CREATE") or "")[:10]
             closed = (d.get("CLOSEDATE") or "")[:10] if d.get("CLOSED") == "Y" else None
             sem = d.get("STAGE_SEMANTIC_ID") or "P"
-            amount = num(d.get("OPPORTUNITY"))
-            cur = d.get("CURRENCY_ID") or CONFIG["base_currency"]
+            amount, cur = parse_money(d.get(rev_field), d.get("CURRENCY_ID") or CONFIG["base_currency"])
             day_for_rate = closed or created
             try:
                 amount_base = rates.to_base(amount, day_for_rate, cur) if amount else 0.0
@@ -362,7 +411,7 @@ def fetch_bitrix(prev: dict, rates: Rates, full: bool) -> tuple:
         stages = prev.get("stages", {})
 
     categories = fetch_categories(prev)
-    return sorted(deals.values(), key=lambda d: d["id"]), stages, categories
+    return sorted(deals.values(), key=lambda d: d["id"]), stages, categories, rev_field
 
 
 def fetch_categories(prev: dict) -> dict:
@@ -429,6 +478,7 @@ def main():
         log(f"{source}: {len(fresh)} строк")
 
     deals, stages, categories = prev.get("deals", []), prev.get("stages", {}), prev.get("categories", {})
+    revenue_field = prev.get("revenue_field")
     bitrix_synced = prev.get("bitrix_synced_at")
     if deals and any("cat" not in d for d in deals):
         log("Битрикс24: в сохранённых сделках нет воронки — перезагружаю все сделки")
@@ -436,7 +486,7 @@ def main():
     if CONFIG["bitrix"].get("enabled") and env("BITRIX_WEBHOOK_URL"):
         try:
             started = dt.datetime.now(dt.timezone.utc).replace(tzinfo=None).isoformat(timespec="seconds")
-            deals, stages, categories = fetch_bitrix(prev, rates, full)
+            deals, stages, categories, revenue_field = fetch_bitrix(prev, rates, full)
             bitrix_synced = started
         except Exception as e:
             errors.append(f"bitrix: {e}")
@@ -454,7 +504,8 @@ def main():
         "sources": {s: bool(CONFIG.get(s, {}).get("enabled")) for s in ("meta", "google")},
         "conversion_labels": {s: list(CONFIG.get(s, {}).get("conversion_fields", {}).values())
                               for s in ("meta", "google")},
-        "errors": errors,
+        "errors": errors + WARNINGS,
+        "revenue_field": revenue_field,
         "ads": ads,
         "deals": deals,
         "stages": stages,
