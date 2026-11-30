@@ -100,7 +100,28 @@ const S = {
 let IDX = null;
 let chart = null;
 
+/** Воронка для строки рекламы по правилам из config.json (pipeline_rules). '' — без воронки. */
+function assignPipelines(data) {
+  const rules = data.pipeline_rules || {};
+  const cache = new Map();
+  for (const r of data.ads) {
+    const key = r.s + '|' + r.c + '|' + (r.a || '');
+    if (!cache.has(key)) {
+      const text = (r.c + ' ' + (r.a || '')).toLowerCase();
+      let p = null;
+      for (const rule of rules.rules || []) {
+        if (rule.source && rule.source !== r.s) continue;
+        if ((rule.match || []).some((m) => text.includes(String(m).toLowerCase()))) { p = String(rule.pipeline); break; }
+      }
+      if (p === null && rules.default && rules.default[r.s] !== null && rules.default[r.s] !== undefined) p = String(rules.default[r.s]);
+      cache.set(key, p ?? '');
+    }
+    r.p = cache.get(key);
+  }
+}
+
 function buildIndex(data) {
+  assignPipelines(data);
   const ads = new Map(), dc = new Map(), dz = new Map();
   const push = (m, k, v) => { if (!k) return; let a = m.get(k); if (!a) m.set(k, a = []); a.push(v); };
   let min = null, max = null;
@@ -119,31 +140,32 @@ function buildIndex(data) {
 
 const chMatch = (ch, filter) => filter === 'all' ? true : ch === filter;
 const catOk = (x, pl = S.pipeline) => pl === 'all' || String(x.cat) === pl;
+const adOk = (r, channel = S.channel, pl = S.pipeline) => chMatch(r.s, channel) && (pl === 'all' || r.p === pl);
 let PIPELINES = []; // [[id, name]]
-const pipelineName = (id) => (PIPELINES.find(([k]) => k === String(id)) || [null, `Воронка ${id}`])[1];
+const pipelineName = (id) => (id === '' ? 'Без воронки' : (PIPELINES.find(([k]) => k === String(id)) || [null, `Воронка ${id}`])[1]);
 const adDeal = (ch, filter) => filter === 'all' ? (ch === 'meta' || ch === 'google') : ch === filter;
 
-/** Все метрики за период по каналу (all | meta | google). */
-function metricsFor(from, to, channel = S.channel) {
+/** Все метрики за период по каналу (all | meta | google) и воронке (all | id | '' — без воронки). */
+function metricsFor(from, to, channel = S.channel, pl = S.pipeline) {
   const a = { sp: 0, im: 0, cl: 0, cv: 0, x: {}, cvBy: {}, dl: 0, dla: 0, dw: 0, df: 0, rev: 0 };
   if (!from || !to || from > to) return derive(a);
   for (const d of eachDay(from, to)) {
     const rows = IDX.ads.get(d);
     if (rows) for (const r of rows) {
-      if (!chMatch(r.s, channel)) continue;
+      if (!adOk(r, channel, pl)) continue;
       a.sp += r.sp; a.im += r.im; a.cl += r.cl; a.cv += r.cv;
       a.cvBy[r.s] = (a.cvBy[r.s] || 0) + r.cv;
       if (r.x) for (const k in r.x) a.x[k] = (a.x[k] || 0) + r.x[k];
     }
     const cr = IDX.dc.get(d);
     if (cr) for (const x of cr) {
-      if (!catOk(x)) continue;
+      if (!catOk(x, pl)) continue;
       a.dla++;
       if (adDeal(x.ch, channel)) a.dl++;
     }
     const cz = IDX.dz.get(d);
     if (cz) for (const x of cz) {
-      if (!catOk(x) || !adDeal(x.ch, channel)) continue;
+      if (!catOk(x, pl) || !adDeal(x.ch, channel)) continue;
       if (x.st === 'S') { a.dw++; a.rev += x.am || 0; }
       else if (x.st === 'F') a.df++;
     }
@@ -249,7 +271,7 @@ function render() {
   let cap = `${fmtRange(S.from, S.to)} · ${daysWord(L)}`;
   if (hasCmp) cap += `  ·  сравнение: ${fmtRange(cf, ct)} · ${daysWord(daysBetween(cf, ct))}`;
   if (S.channel !== 'all') cap += `  ·  ${CH_NAME[S.channel]}`;
-  if (S.pipeline !== 'all') cap += `  ·  воронка «${pipelineName(S.pipeline)}» (влияет на сделки, не на рекламу)`;
+  if (S.pipeline !== 'all') cap += `  ·  воронка «${pipelineName(S.pipeline)}»`;
   $('#period-caption').textContent = cap;
 
   const cur = metricsFor(S.from, S.to);
@@ -396,11 +418,12 @@ function campaignAgg(from, to) {
     const rows = IDX.ads.get(d);
     if (!rows) continue;
     for (const r of rows) {
-      if (!chMatch(r.s, S.channel)) continue;
+      if (!adOk(r)) continue;
       const k = r.s + '|' + r.c;
       let a = m.get(k);
-      if (!a) m.set(k, a = { s: r.s, c: r.c, sp: 0, im: 0, cl: 0, cv: 0, x: {}, dl: 0, dw: 0, rev: 0 });
+      if (!a) m.set(k, a = { s: r.s, c: r.c, sp: 0, im: 0, cl: 0, cv: 0, x: {}, dl: 0, dw: 0, rev: 0, ps: new Set() });
       a.sp += r.sp; a.im += r.im; a.cl += r.cl; a.cv += r.cv;
+      a.ps.add(r.p);
     }
   }
   for (const [k, a] of m) m.set(k, derive(a));
@@ -422,7 +445,8 @@ function renderCampaigns(cf, ct, hasCmp) {
   const head = `<thead><tr>${th('c', 'Кампания')}${cols.map((k) => th(k, METRICS[k].name)).join('')}</tr></thead>`;
   const body = list.map(([k, a]) => {
     const p = prev.get(k) || empty;
-    return `<tr><td class="name" title="${esc(a.c)}">${dot(a.s)}${esc(a.c)}</td>${cols.map((c) => cell(a, p, c, hasCmp)).join('')}</tr>`;
+    const pls = PIPELINES.length > 1 ? `<span class="sub muted">${esc([...a.ps].map(pipelineName).join(', '))}</span>` : '';
+    return `<tr><td class="name" title="${esc(a.c)}">${dot(a.s)}${esc(a.c)}${pls}</td>${cols.map((c) => cell(a, p, c, hasCmp)).join('')}</tr>`;
   }).join('') || `<tr><td colspan="${cols.length + 1}" class="muted">Нет данных за период</td></tr>`;
   $('#t-campaigns').innerHTML = head + '<tbody>' + body + '</tbody>';
 }
@@ -493,11 +517,12 @@ function pipelineStats(from, to) {
   const out = new Map();
   const get = (id) => {
     let o = out.get(id);
-    if (!o) out.set(id, o = { n: 0, meta: 0, google: 0, p: 0, w: 0, f: 0, rev: 0 });
+    if (!o) out.set(id, o = emptyPl());
     return o;
   };
   if (!from || !to) return out;
   for (const d of eachDay(from, to)) {
+    for (const r of IDX.ads.get(d) || []) { const o = get(r.p); o.sp += r.sp; o.cl += r.cl; o.cv += r.cv; }
     for (const x of IDX.dc.get(d) || []) {
       const o = get(String(x.cat));
       o.n++;
@@ -506,11 +531,22 @@ function pipelineStats(from, to) {
     }
     for (const x of IDX.dz.get(d) || []) {
       const o = get(String(x.cat));
-      if (x.st === 'S') { o.w++; o.rev += x.am || 0; } else if (x.st === 'F') o.f++;
+      if (x.st === 'S') {
+        o.w++; o.rev += x.am || 0;
+        if (x.ch === 'meta' || x.ch === 'google') { o.wAd++; o.revAd += x.am || 0; }
+      } else if (x.st === 'F') o.f++;
     }
   }
-  for (const o of out.values()) { o.cnv = o.n ? o.w / o.n : null; o.avg = o.w ? o.rev / o.w : null; }
+  for (const o of out.values()) finishPl(o);
   return out;
+}
+const PL_SUM = ['sp', 'cl', 'cv', 'n', 'meta', 'google', 'p', 'w', 'f', 'rev', 'wAd', 'revAd'];
+const emptyPl = () => Object.fromEntries(PL_SUM.map((k) => [k, 0]));
+function finishPl(o) {
+  const div = (x, y) => (y ? x / y : null);
+  o.cnv = div(o.w, o.n); o.avg = div(o.rev, o.w); o.cpa = div(o.sp, o.cv);
+  o.cpd = div(o.sp, o.meta + o.google); o.drr = div(o.sp, o.revAd);
+  return o;
 }
 function renderPipelines(cf, ct, hasCmp) {
   const card = $('#pipelines-card');
@@ -518,23 +554,28 @@ function renderPipelines(cf, ct, hasCmp) {
   card.hidden = false;
   const cur = pipelineStats(S.from, S.to), prev = hasCmp ? pipelineStats(cf, ct) : new Map();
   const cols = [
+    ['sp', 'Расход', 'money', 0], ['cv', 'Конверсии', 'dec', 1], ['cpa', 'Стоимость конверсии', 'money', -1],
     ['n', 'Новые сделки', 'int', 1], ['meta', 'Из Meta Ads', 'int', 1], ['google', 'Из Google Ads', 'int', 1],
-    ['p', 'Из них в работе', 'int', 0], ['w', 'Успешные', 'int', 1], ['f', 'Проваленные', 'int', -1],
+    ['cpd', 'Стоимость сделки из рекламы', 'money', -1], ['w', 'Успешные', 'int', 1], ['f', 'Проваленные', 'int', -1],
     ['rev', 'Выручка', 'money', 1], ['avg', 'Средний чек', 'money', 1], ['cnv', 'Конверсия в продажу', 'pct', 1],
+    ['drr', 'ДРР', 'pct', -1],
   ];
   const keyFor = (dir) => (dir > 0 ? 'dl' : dir < 0 ? 'cpd' : 'sp');
   const td = (c, p, [k, , type, dir]) => `<td>${fmt(c[k], type)}${hasCmp ? `<span class="sub">${deltaHtml(c[k], p[k], keyFor(dir))}</span>` : ''}</td>`;
-  const empty = { n: 0, meta: 0, google: 0, p: 0, w: 0, f: 0, rev: 0, cnv: null, avg: null };
+  const empty = finishPl(emptyPl());
   const head = `<thead><tr><th>Воронка</th>${cols.map((c) => `<th>${c[1]}</th>`).join('')}</tr></thead>`;
-  const tot = { ...empty }, ptot = { ...empty };
+  const tot = emptyPl(), ptot = emptyPl();
   const ids = PIPELINES.map(([id]) => id);
-  for (const id of cur.keys()) if (!ids.includes(id)) ids.push(id);
+  for (const id of [...cur.keys(), ...prev.keys()]) if (!ids.includes(id)) ids.push(id);
   const rows = ids.map((id) => {
     const c = cur.get(id) || empty, p = prev.get(id) || empty;
-    for (const k of ['n', 'meta', 'google', 'p', 'w', 'f', 'rev']) { tot[k] += c[k]; ptot[k] += p[k]; }
-    return `<tr data-pl="${esc(id)}" class="${S.pipeline === id ? 'selected' : ''}" title="Показать только эту воронку"><td>${esc(pipelineName(id))}</td>${cols.map((col) => td(c, p, col)).join('')}</tr>`;
+    for (const k of PL_SUM) { tot[k] += c[k]; ptot[k] += p[k]; }
+    const real = PIPELINES.some(([k]) => k === id);
+    const attrs = real ? `data-pl="${esc(id)}" class="${S.pipeline === id ? 'selected' : ''}" title="Показать только эту воронку"`
+      : 'title="Кампании, которые не подошли ни под одно правило pipeline_rules в config.json"';
+    return `<tr ${attrs}><td>${esc(pipelineName(id))}</td>${cols.map((col) => td(c, p, col)).join('')}</tr>`;
   });
-  for (const o of [tot, ptot]) { o.cnv = o.n ? o.w / o.n : null; o.avg = o.w ? o.rev / o.w : null; }
+  finishPl(tot); finishPl(ptot);
   rows.push(`<tr class="total"><td>Итого</td>${cols.map((col) => td(tot, ptot, col)).join('')}</tr>`);
   $('#t-pipelines').innerHTML = head + '<tbody>' + rows.join('') + '</tbody>';
 }
@@ -701,7 +742,7 @@ function demoData() {
   let seed = 20261129;
   const rnd = () => { seed |= 0; seed = (seed + 0x6d2b79f5) | 0; let t = Math.imul(seed ^ (seed >>> 15), 1 | seed); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296; };
   const camps = {
-    meta: [['Высокоранговая Индия', 4.5, 0.013, 0.13, 0.12], ['Локалы', 12.9, 0.016, 0.07, 0.18], ['Высокоранговый БВ', 0.85, 0.023, 0.14, 0.12], ['Высокоранговая ЮВА', 0.83, 0.022, 0.12, 0.12]],
+    meta: [['Высокоранговая Индия', 4.5, 0.013, 0.13, 0.12, 'Высокоранговая индия Видео'], ['Локалы', 8.8, 0.016, 0.07, 0.18, 'Акция статика'], ['Локалы', 4.1, 0.015, 0.06, 0.19, 'Акция статика — Астана'], ['Высокоранговый БВ', 0.85, 0.023, 0.14, 0.12, 'Высокоранговый БВ видео'], ['Высокоранговая ЮВА', 0.83, 0.022, 0.12, 0.12, 'Высокоранговая ЮВА']],
     google: [['almaty_google_search_keywords_1', 51, 0.17, 0.096, 0.67], ['П Almaty En', 28, 0.153, 0.056, 0.63], ['shymkent_google_search_keywords_new', 13, 0.243, 0.084, 0.4], ['astana_google_search_keywords_new', 21, 0.198, 0.089, 0.54], ['П Alma Rent EN', 11.8, 0.164, 0.22, 2.1]],
   };
   const stages = {
@@ -717,13 +758,14 @@ function demoData() {
     const season = 1 + 0.35 * Math.sin(((doy - 80) / 365) * 2 * Math.PI) + (wd === 5 || wd === 6 ? 0.12 : 0);
     const growth = 0.8 + 0.4 * ((toMs(d) - toMs(start)) / (toMs(end) - toMs(start) + 1));
     for (const s of ['meta', 'google']) {
-      for (const [c, spend, ctr, cr, cpc] of camps[s]) {
+      for (const [c, spend, ctr, cr, cpc, adset] of camps[s]) {
         const sp = spend * season * growth * (0.7 + rnd() * 0.6);
         const cl = Math.max(0, Math.round(sp / (cpc * (0.8 + rnd() * 0.4))));
         const im = Math.round(cl / (ctr * (0.85 + rnd() * 0.3)));
         let cv = 0;
         for (let i = 0; i < cl; i++) if (rnd() < cr) cv++;
         const row = { d, s, c, sp: Math.round(sp * 100) / 100, im, cl, cv };
+        if (adset) row.a = adset;
         if (s === 'meta') {
           const lead = c === 'Локалы' ? 0 : Math.round(cv * 0.95);
           row.x = {}; if (lead) row.x['Лиды'] = lead; if (cv - lead) row.x['Переписки'] = cv - lead;
@@ -741,7 +783,8 @@ function demoData() {
             if (r < 0.42) { st = 'S'; sg = 'WON'; } else if (r < 0.75) { st = 'F'; sg = 'LOSE'; }
             if (st !== 'P') { dz = addDays(d, lag); if (dz > end) { dz = null; st = 'P'; sg = 'PREPARATION'; } }
           }
-          const cat = /shymkent/i.test(c) ? 3 : /astana/i.test(c) ? 5 : rnd() < 0.8 ? 2 : rnd() < 0.5 ? 3 : 5;
+          const nm = c + ' ' + (adset || '');
+          const cat = /shymkent/i.test(nm) ? 3 : /astana|астана/i.test(nm) ? 5 : 2;
           deals.push({ id: id++, dc: d, dz, st, sg, am: st === 'S' ? Math.round(180 + rnd() * 900) : 0, ch: s, cat });
         }
       }
@@ -758,6 +801,14 @@ function demoData() {
     version: 1, project: 'Rentacars', base_currency: 'USD', generated_at: new Date().toISOString(),
     sources: { meta: true, google: true }, errors: [], ads, deals, stages,
     categories: { 2: 'Отдел продаж Алматы', 3: 'Отдел продаж Шымкент', 5: 'Отдел продаж Астана' },
+    pipeline_rules: {
+      rules: [
+        { match: ['астана', 'astana'], pipeline: 5 },
+        { match: ['шымкент', 'shymkent'], pipeline: 3 },
+        { match: ['алматы', 'almaty', 'alma'], pipeline: 2 },
+      ],
+      default: { meta: 2, google: null },
+    },
   };
 }
 

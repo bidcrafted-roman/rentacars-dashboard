@@ -23,6 +23,16 @@
     }
   },
 
+  "pipeline_rules": {
+    "_comment": "Привязка рекламы к воронкам Битрикс24. Правила проверяются по порядку: если в названии кампании или группы объявлений (Meta) есть одно из слов match — строка относится к воронке pipeline. Если ни одно правило не подошло — берётся default для источника; null = «Без воронки».",
+    "rules": [
+      { "match": ["астана", "astana", "акмол", "nur-sultan"], "pipeline": 5 },
+      { "match": ["шымкент", "shymkent", "chimkent"], "pipeline": 3 },
+      { "match": ["алматы", "almaty", "alma"], "pipeline": 2 }
+    ],
+    "default": { "meta": 2, "google": null }
+  },
+
   "bitrix": {
     "enabled": true,
     "category_ids": [1, 2, 3, 5],

@@ -210,8 +210,9 @@ def fetch_ads(source: str, cfg: dict, d_from: dt.date, d_to: dt.date, rates: Rat
     cur_field = {"meta": "account_currency", "google": "currency_code"}[source]
     clicks_field = cfg.get("clicks_field", "clicks")
     conv_fields = cfg.get("conversion_fields", {})
+    adset_field = "adset_name" if source == "meta" else None  # у Meta город часто задан группой объявлений
     fields = sorted({"date", "account_id", "campaign", "spend", "impressions", "clicks",
-                     clicks_field, cur_field, *conv_fields.keys()})
+                     clicks_field, cur_field, *conv_fields.keys(), *([adset_field] if adset_field else [])})
 
     rows = []
     # Windsor стабильнее отдаёт большие диапазоны кусками
@@ -232,10 +233,13 @@ def fetch_ads(source: str, cfg: dict, d_from: dt.date, d_to: dt.date, rates: Rat
             continue
         date = str(r.get("date"))[:10]
         camp = r.get("campaign") or "(без названия)"
+        adset = (r.get(adset_field) or "") if adset_field else ""
         cur = r.get(cur_field) or CONFIG["base_currency"]
-        key = (date, camp)
+        key = (date, camp, adset)
         row = out.setdefault(key, {"d": date, "s": source, "c": camp, "sp": 0.0, "im": 0, "cl": 0,
                                    "cv": 0.0, "x": {}})
+        if adset_field:
+            row["a"] = adset
         row["sp"] += rates.to_base(num(r.get("spend")), date, cur)
         row["im"] += int(num(r.get("impressions")))
         row["cl"] += int(num(r.get(clicks_field)))
@@ -409,7 +413,8 @@ def main():
         if not env("WINDSOR_API_KEY"):
             log(f"{source}: нет WINDSOR_API_KEY — пропускаю")
             continue
-        have = any(a["s"] == source for a in ads)
+        # для Meta нужны группы объявлений; старые строки без них — перезагружаем всю историю
+        have = any(a["s"] == source and (source != "meta" or "a" in a) for a in ads)
         days = int(env("ADS_DAYS") or CONFIG.get("ads_refresh_days", 30))
         d_from = start_date if (full or not have) else max(start_date, today - dt.timedelta(days=days))
         log(f"{source}: загрузка {d_from} … {today}")
@@ -454,6 +459,7 @@ def main():
         "deals": deals,
         "stages": stages,
         "categories": categories,
+        "pipeline_rules": CONFIG.get("pipeline_rules", {}),
         "rates": rates.cache,
     }
 
