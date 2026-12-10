@@ -34,6 +34,16 @@
     }
   },
 
+  "yandex": {
+    "enabled": true,
+    "source": "report_import",
+    "_source_comment": "Выгрузка «Мастер отчетов» Яндекс Директа (кампания, № кампании, день, расход, клики, конверсии по целям) загружается в секрет YANDEX_DIRECT_ROWS скриптом scripts/yandex_import.ps1. Дни выгрузки заменяются, загруженные раньше месяцы сохраняются.",
+    "currency": "KZT",
+    "_currency_comment": "Валюта расхода в выгрузке (в отчёте подписано «Расход, null»). Расход берётся как в отчёте.",
+    "conversion_goals": ["Клик по Whatsapp", "Клик по номеру", "Форма бронирования", "Форма Контакты", "Thank you Page", "Заявка (клик по кнопке)"],
+    "_goals_comment": "Цели Метрики, которые считаются конверсиями (названия как в выгрузке, без номера цели)."
+  },
+
   "ga4": {
     "enabled": true,
     "property_id": "459693075",
@@ -84,7 +94,7 @@
       { "match": ["шымкент", "shymkent", "chimkent"], "pipeline": 3 },
       { "match": ["алматы", "almaty", "alma"], "pipeline": 2 }
     ],
-    "default": { "meta": 2, "google": null }
+    "default": { "meta": 2, "google": null, "yandex": 2 }
   },
 
   "bitrix": {
@@ -106,6 +116,12 @@
         "utm_medium_exclude": ["organic", "referral", "none"],
         "source_id": ["UC_PPUNRT"],
         "_source_names": "UC_PPUNRT — Google Ads"
+      },
+      "yandex": {
+        "utm_source": ["yandex", "yadirect", "ya_direct", "ydirect"],
+        "utm_medium_exclude": ["organic", "referral", "none"],
+        "source_id": [],
+        "_source_names": "Источник «Яндекс Директ» в Битрикс24, если он есть, — добавьте его код в source_id"
       }
     }
   }

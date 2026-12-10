@@ -16,6 +16,8 @@ import datetime as dt
 
 META_SOURCES = {"fb", "ig", "an", "msg", "facebook", "instagram", "meta",
                 "m.facebook.com", "l.facebook.com", "lm.facebook.com", "l.instagram.com"}
+YANDEX_SOURCES = {"yandex", "yadirect", "ya_direct", "ydirect", "direct.yandex.ru", "yabs.yandex.ru", "yabs.yandex.kz"}
+PAID_MEDIUMS = ("cpc", "ppc", "paid", "paidsearch", "display", "video", "cpm")
 
 
 def _minute(s: str):
@@ -26,12 +28,14 @@ def _minute(s: str):
 
 
 def site_channel(src: str, med: str) -> str:
-    """Канал по источнику/каналу сессии GA4: meta, google или other."""
+    """Канал по источнику/каналу сессии GA4: meta, google, yandex или other."""
     s, m = (src or "").lower(), (med or "").lower()
     if s in META_SOURCES and m not in ("organic", "referral"):
         return "meta"
-    if s in ("google", "youtube") and m in ("cpc", "ppc", "paid", "paidsearch", "display", "video"):
+    if s in ("google", "youtube") and m in PAID_MEDIUMS:
         return "google"
+    if s in YANDEX_SOURCES and m in PAID_MEDIUMS:
+        return "yandex"
     return "other"
 
 

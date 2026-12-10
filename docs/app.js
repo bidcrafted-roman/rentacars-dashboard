@@ -97,9 +97,13 @@ const METRICS = {
 const SITE_KPI = ['ss', 'wa', 'call', 'form', 'pay', 'scr', 'dm', 'dmp'];
 const ADS_KPI = ['sp', 'im', 'cl', 'ctr', 'cpc', 'cv', 'cr', 'cpa'];
 const CRM_KPI = ['dl', 'dla', 'l2d', 'cpd', 'dw', 'rev', 'cpw', 'drr'];
-const CH_NAME = { meta: 'Meta Ads', google: 'Google Ads', other: 'Другие источники' };
+const CH_NAME = { meta: 'Meta Ads', google: 'Google Ads', yandex: 'Яндекс Директ', other: 'Другие источники' };
+const CH_FROM = { meta: 'Из Meta Ads', google: 'Из Google Ads', yandex: 'Из Яндекс Директа' };
 const css = (v) => getComputedStyle(document.documentElement).getPropertyValue(v).trim();
-const CH_COLOR = { meta: '--s-meta', google: '--s-google', other: '--s-other' };
+const CH_COLOR = { meta: '--s-meta', google: '--s-google', yandex: '--s-yandex', other: '--s-other' };
+/** Рекламные каналы; CHS — те из них, что есть в данных (реклама или сделки). */
+const AD_CH = ['meta', 'google', 'yandex'];
+let CHS = ['meta', 'google'];
 
 /* ------------------------------------------------------------------ состояние */
 const S = {
@@ -161,10 +165,13 @@ function buildIndex(data) {
 
 /* ------------------------------------------------------------------ сайт (GA4) */
 const META_SRC = new Set(['fb', 'ig', 'an', 'msg', 'facebook', 'instagram', 'meta', 'm.facebook.com', 'l.facebook.com', 'lm.facebook.com', 'l.instagram.com']);
+const YANDEX_SRC = new Set(['yandex', 'yadirect', 'ya_direct', 'ydirect', 'direct.yandex.ru', 'yabs.yandex.ru', 'yabs.yandex.kz']);
+const PAID_MED = ['cpc', 'ppc', 'paid', 'paidsearch', 'display', 'video', 'cpm'];
 function siteChannel(src, med) {
   const s = (src || '').toLowerCase(), m = (med || '').toLowerCase();
   if (META_SRC.has(s) && m !== 'organic' && m !== 'referral') return 'meta';
-  if ((s === 'google' || s === 'youtube') && ['cpc', 'ppc', 'paid', 'paidsearch', 'display', 'video'].includes(m)) return 'google';
+  if ((s === 'google' || s === 'youtube') && PAID_MED.includes(m)) return 'google';
+  if (YANDEX_SRC.has(s) && PAID_MED.includes(m)) return 'yandex';
   return 'other';
 }
 // группы ключевых событий GA4 (wa_lead дублирует click_wa и нужен только для кода заявки)
@@ -187,7 +194,7 @@ const catOk = (x, pl = S.pipeline) => pl === 'all' || String(x.cat) === pl;
 const adOk = (r, channel = S.channel, pl = S.pipeline) => chMatch(r.s, channel) && (pl === 'all' || r.p === pl);
 let PIPELINES = []; // [[id, name]]
 const pipelineName = (id) => (id === '' ? 'Без воронки' : (PIPELINES.find(([k]) => k === String(id)) || [null, `Воронка ${id}`])[1]);
-const adDeal = (ch, filter) => filter === 'all' ? (ch === 'meta' || ch === 'google') : ch === filter;
+const adDeal = (ch, filter) => filter === 'all' ? AD_CH.includes(ch) : ch === filter;
 /** Канал сделки: по CRM или уточнённый по сайту (если сделка склеена с действием на сайте). */
 const dealCh = (x) => (S.attr === 'site' && x.at ? x.at.ch : x.ch);
 
@@ -391,7 +398,7 @@ function renderChart(cf, ct, hasCmp) {
   });
 
   if (!hasCmp && S.channel === 'all') {
-    for (const ch of ['meta', 'google']) {
+    for (const ch of CHS) {
       const col = css(CH_COLOR[ch]);
       datasets.push(line(CH_NAME[ch], col, cb.map(([a, b]) => metricsFor(a, b, ch)[key]), false, cb));
       legend.push(`<span><i style="border-color:${col}"></i>${CH_NAME[ch]}</span>`);
@@ -457,7 +464,7 @@ const dot = (ch) => `<span class="dot" style="background:var(${CH_COLOR[ch]})"><
 function renderChannels(cf, ct, hasCmp) {
   const cols = ['sp', 'im', 'cl', 'ctr', 'cpc', 'cv', 'cr', 'cpa', 'dl', 'cpd', 'dw', 'rev', 'drr'];
   const head = `<thead><tr><th>Канал</th>${cols.map((k) => `<th>${METRICS[k].name}</th>`).join('')}</tr></thead>`;
-  const rows = ['meta', 'google', 'all'].map((ch) => {
+  const rows = [...CHS, 'all'].map((ch) => {
     const cur = metricsFor(S.from, S.to, ch), prev = hasCmp ? metricsFor(cf, ct, ch) : null;
     const name = ch === 'all' ? 'Итого' : `${dot(ch)}${CH_NAME[ch]}`;
     return `<tr class="${ch === 'all' ? 'total' : ''}"><td>${name}</td>${cols.map((k) => cell(cur, prev, k, hasCmp)).join('')}</tr>`;
@@ -507,7 +514,7 @@ function renderCampaigns(cf, ct, hasCmp) {
 
 function dealStats(from, to) {
   const out = {};
-  for (const ch of ['meta', 'google', 'other']) out[ch] = { n: 0, p: 0, w: 0, f: 0, rev: 0 };
+  for (const ch of [...AD_CH, 'other']) out[ch] = { n: 0, p: 0, w: 0, f: 0, rev: 0 };
   if (!from || !to) return out;
   for (const d of eachDay(from, to)) {
     for (const x of IDX.dc.get(d) || []) { if (!catOk(x)) continue; const o = out[dealCh(x)] || out.other; o.n++; if (x.st === 'P') o.p++; }
@@ -521,7 +528,7 @@ function dealStats(from, to) {
 }
 function renderDeals(cf, ct, hasCmp) {
   const cur = dealStats(S.from, S.to), prev = hasCmp ? dealStats(cf, ct) : null;
-  const spend = { meta: metricsFor(S.from, S.to, 'meta').sp, google: metricsFor(S.from, S.to, 'google').sp };
+  const spend = Object.fromEntries(CHS.map((ch) => [ch, metricsFor(S.from, S.to, ch).sp]));
   const td = (v, p, type, dir) => {
     let d = '';
     if (hasCmp) {
@@ -532,7 +539,7 @@ function renderDeals(cf, ct, hasCmp) {
   };
   const head = '<thead><tr><th>Источник</th><th>Новые</th><th>Из них в работе</th><th>Успешные</th><th>Проваленные</th><th>Выручка</th><th>Стоимость сделки</th></tr></thead>';
   const tot = { n: 0, p: 0, w: 0, f: 0, rev: 0 }, ptot = { n: 0, p: 0, w: 0, f: 0, rev: 0 };
-  const rows = ['meta', 'google', 'other'].map((ch) => {
+  const rows = [...CHS, 'other'].map((ch) => {
     const c = cur[ch], p = prev ? prev[ch] : {};
     for (const k in tot) { tot[k] += c[k]; if (prev) ptot[k] += p[k]; }
     const cpd = spend[ch] !== undefined && c.n ? spend[ch] / c.n : null;
@@ -580,26 +587,26 @@ function pipelineStats(from, to) {
     for (const x of IDX.dc.get(d) || []) {
       const o = get(String(x.cat));
       o.n++;
-      { const c = dealCh(x); if (c === 'meta') o.meta++; else if (c === 'google') o.google++; }
+      { const c = dealCh(x); if (AD_CH.includes(c)) o[c]++; }
       if (x.st === 'P') o.p++;
     }
     for (const x of IDX.dz.get(d) || []) {
       const o = get(String(x.cat));
       if (x.st === 'S') {
         o.w++; o.rev += x.am || 0;
-        if (dealCh(x) === 'meta' || dealCh(x) === 'google') { o.wAd++; o.revAd += x.am || 0; }
+        if (AD_CH.includes(dealCh(x))) { o.wAd++; o.revAd += x.am || 0; }
       } else if (x.st === 'F') o.f++;
     }
   }
   for (const o of out.values()) finishPl(o);
   return out;
 }
-const PL_SUM = ['sp', 'cl', 'cv', 'n', 'meta', 'google', 'p', 'w', 'f', 'rev', 'wAd', 'revAd'];
+const PL_SUM = ['sp', 'cl', 'cv', 'n', ...AD_CH, 'p', 'w', 'f', 'rev', 'wAd', 'revAd'];
 const emptyPl = () => Object.fromEntries(PL_SUM.map((k) => [k, 0]));
 function finishPl(o) {
   const div = (x, y) => (y ? x / y : null);
   o.cnv = div(o.w, o.n); o.avg = div(o.rev, o.w); o.cpa = div(o.sp, o.cv);
-  o.cpd = div(o.sp, o.meta + o.google); o.drr = div(o.sp, o.revAd);
+  o.cpd = div(o.sp, AD_CH.reduce((s, ch) => s + o[ch], 0)); o.drr = div(o.sp, o.revAd);
   return o;
 }
 function renderPipelines(cf, ct, hasCmp) {
@@ -609,7 +616,7 @@ function renderPipelines(cf, ct, hasCmp) {
   const cur = pipelineStats(S.from, S.to), prev = hasCmp ? pipelineStats(cf, ct) : new Map();
   const cols = [
     ['sp', 'Расход', 'money', 0], ['cv', 'Конверсии', 'dec', 1], ['cpa', 'Стоимость конверсии', 'money', -1],
-    ['n', 'Новые сделки', 'int', 1], ['meta', 'Из Meta Ads', 'int', 1], ['google', 'Из Google Ads', 'int', 1],
+    ['n', 'Новые сделки', 'int', 1], ...CHS.map((ch) => [ch, CH_FROM[ch], 'int', 1]),
     ['cpd', 'Стоимость сделки из рекламы', 'money', -1], ['w', 'Успешные', 'int', 1], ['f', 'Проваленные', 'int', -1],
     ['rev', 'Выручка', 'money', 1], ['avg', 'Средний чек', 'money', 1], ['cnv', 'Конверсия в продажу', 'pct', 1],
     ['drr', 'ДРР', 'pct', -1],
@@ -726,7 +733,7 @@ function renderSiteChart(cf, ct, hasCmp) {
   const line = (label, color, data, dash) => ({ label, data, borderColor: color, backgroundColor: color, borderWidth: gran === 'minute' ? 1.5 : 2,
     borderDash: dash ? [5, 4] : [], pointRadius: keys.length === 1 ? 4 : 0, pointHoverRadius: 4, pointHitRadius: 8, tension: gran === 'minute' ? 0 : 0.25, spanGaps: true });
   if (!hasCmp && S.channel === 'all') {
-    for (const ch of ['meta', 'google', 'other']) {
+    for (const ch of [...CHS, 'other']) {
       const ser = siteSeries(S.from, S.to, gran, ev, ch), col = css(CH_COLOR[ch]);
       datasets.push(line(CH_NAME[ch], col, keys.map((k) => ser.get(k) || 0)));
       legend.push(`<span><i style="border-color:${col}"></i>${CH_NAME[ch]}</span>`);
@@ -864,7 +871,7 @@ function renderMetaAds() {
   const list = sortedRows([...metaAdStats(S.from, S.to).values()], S.sortAds, 'ad');
   const head = `<thead><tr>${thSort(S.sortAds, 'ad', 'Объявление')}${cols.map(([k, n]) => thSort(S.sortAds, k, n)).join('')}</tr></thead>`;
   const rows = list.map((o) => `<tr><td class="name" title="${esc(o.c + ' / ' + o.a)}">${esc(o.ad)}${o.c ? `<span class="sub muted">${esc(o.c)}${o.a ? ' · ' + esc(o.a) : ''}</span>` : ''}</td>${cols.map(([k, , t]) => `<td>${fmt(o[k], t)}</td>`).join('')}</tr>`).join('')
-    || `<tr><td colspan="${cols.length + 1}" class="muted">${S.channel === 'google' ? 'Выбран канал Google Ads' : 'Нет данных по объявлениям Meta за период'}</td></tr>`;
+    || `<tr><td colspan="${cols.length + 1}" class="muted">${S.channel !== 'all' && S.channel !== 'meta' ? `Выбран канал ${CH_NAME[S.channel]}` : 'Нет данных по объявлениям Meta за период'}</td></tr>`;
   $('#t-meta-ads').innerHTML = head + '<tbody>' + rows + '</tbody>';
 }
 
@@ -986,6 +993,11 @@ function start(data, demo = false) {
   $('#errors').textContent = errs.length ? 'При последнем обновлении были ошибки: ' + errs.join('; ') : '';
   $('#chart-metric').innerHTML = Object.entries(METRICS).filter(([k]) => !SITE_KEYS.has(k)).map(([k, m]) => `<option value="${k}">${m.name}</option>`).join('');
   $('#site-event').innerHTML = Object.entries(SITE_GROUPS).map(([k, g]) => `<option value="${k}">${g.name}</option>`).join('');
+  // рекламные каналы: те, по которым есть расходы или сделки (в CRM или по сайту)
+  const seen = new Set(data.ads.map((r) => r.s));
+  for (const x of data.deals) { seen.add(x.ch); if (x.at) seen.add(x.at.ch); }
+  CHS = AD_CH.filter((ch) => seen.has(ch));
+  for (const o of $('#channel').options) if (AD_CH.includes(o.value)) o.hidden = !CHS.includes(o.value);
   // воронки: из справочника + все, что встречаются в сделках
   const cats = { ...(data.categories || {}) };
   for (const d of data.deals) if (d.cat !== undefined && !(String(d.cat) in cats)) cats[String(d.cat)] = `Воронка ${d.cat}`;
@@ -1089,6 +1101,7 @@ function demoData() {
   const camps = {
     meta: [['Высокоранговая Индия', 4.5, 0.013, 0.13, 0.12, 'Высокоранговая индия Видео'], ['Локалы', 8.8, 0.016, 0.07, 0.18, 'Акция статика'], ['Локалы', 4.1, 0.015, 0.06, 0.19, 'Акция статика — Астана'], ['Высокоранговый БВ', 0.85, 0.023, 0.14, 0.12, 'Высокоранговый БВ видео'], ['Высокоранговая ЮВА', 0.83, 0.022, 0.12, 0.12, 'Высокоранговая ЮВА']],
     google: [['almaty_google_search_keywords_1', 51, 0.17, 0.096, 0.67], ['П Almaty En', 28, 0.153, 0.056, 0.63], ['shymkent_google_search_keywords_new', 13, 0.243, 0.084, 0.4], ['astana_google_search_keywords_new', 21, 0.198, 0.089, 0.54], ['П Alma Rent EN', 11.8, 0.164, 0.22, 2.1]],
+    yandex: [['almaty_yandex_search_keyword', 6, 0.06, 0.1, 0.2], ['astana_yandex_search_keywords', 4, 0.05, 0.1, 0.3], ['cis_yandex_search_keywords', 7, 0.07, 0.08, 0.15], ['shymkent_yandex_epk_keywords', 3, 0.05, 0.1, 0.3]],
   };
   const stages = {
     NEW: { n: 'Новая заявка', o: 10 }, PREPARATION: { n: 'Подбор авто', o: 20 }, PREPAYMENT_INVOICE: { n: 'Предоплата', o: 30 },
@@ -1105,7 +1118,8 @@ function demoData() {
     const recent = (toMs(end) - toMs(d)) / DAY <= 60;
     const minuteOf = () => ymd(d) + String(9 + Math.floor(rnd() * 14)).padStart(2, '0') + String(Math.floor(rnd() * 60)).padStart(2, '0');
     const back = (m, k) => { const t = new Date(Date.UTC(+m.slice(0, 4), +m.slice(4, 6) - 1, +m.slice(6, 8), +m.slice(8, 10), +m.slice(10, 12) - k)); return t.toISOString().replace(/\D/g, '').slice(0, 12); };
-    for (const s of ['meta', 'google']) {
+    for (const s of ['meta', 'google', 'yandex']) {
+      if (s === 'yandex' && d < '2025-09-01') continue; // Яндекс — только из выгрузок за последние месяцы
       for (const [idx, [c, spend, ctr, cr, cpc, adset]] of camps[s].entries()) {
         const aid = s === 'meta' ? `D${idx + 1}` : null;
         const sp = spend * season * growth * (0.7 + rnd() * 0.6);
@@ -1139,9 +1153,9 @@ function demoData() {
           const deal = { id: id++, dc: d, dz, st, sg, am: st === 'S' ? Math.round(180 + rnd() * 900) : 0, ch: s, cat, tm, sid: 'WZdemo' };
           // как сделка нашлась на сайте (только за последние 60 дней — как в реальной загрузке)
           const r2 = rnd();
-          if (recent && s === 'google') {
-            if (r2 < 0.45) deal.at = { via: 'promo', src: 'google', med: 'cpc', camp: '', ch: 'google', t: tm };
-            else if (r2 < 0.8) deal.at = { via: r2 < 0.65 ? 'code' : 'time', src: 'google', med: 'cpc', camp: c, ev: 'click_wa', lp: rnd() < 0.5 ? '/' : '/cars/', ch: 'google', t: back(tm, 1 + Math.floor(rnd() * 3)) };
+          if (recent && (s === 'google' || s === 'yandex')) {
+            if (r2 < 0.45) deal.at = { via: 'promo', src: s, med: 'cpc', camp: '', ch: s, t: tm };
+            else if (r2 < 0.8) deal.at = { via: r2 < 0.65 ? 'code' : 'time', src: s, med: 'cpc', camp: c, ev: 'click_wa', lp: rnd() < 0.5 ? '/' : '/cars/', ch: s, t: back(tm, 1 + Math.floor(rnd() * 3)) };
           } else if (recent && s === 'meta') {
             if (/Локалы/.test(c)) {
               if (r2 < 0.35) deal.at = { via: 'fb_link', src: 'fb', med: 'ctwa', camp: '', ch: 'meta', t: tm };
@@ -1174,7 +1188,7 @@ function demoData() {
   }
   // GA4: сессии по часам (120 дней) и ключевые события по минутам
   const ga_hr = [], ga_ev = [];
-  const traffic = [['google', 'cpc', 'almaty_google_search_keywords_1', 7], ['fb', 'paid', 'Горнолыжка', 6], ['ig', 'paid', 'Высокоранговая Индия', 3],
+  const traffic = [['google', 'cpc', 'almaty_google_search_keywords_1', 7], ['fb', 'paid', 'Горнолыжка', 6], ['ig', 'paid', 'Высокоранговая Индия', 3], ['yandex', 'cpc', 'cis_yandex_search_keywords', 1.5],
     ['google', 'organic', '(organic)', 3], ['(direct)', '(none)', '(direct)', 2.5], ['chatgpt.com', 'ai-assistant', '(referral)', 0.3]];
   const curve = [0.2, 0.1, 0.05, 0.05, 0.05, 0.1, 0.3, 0.6, 0.9, 1.1, 1.3, 1.4, 1.4, 1.3, 1.3, 1.3, 1.3, 1.4, 1.5, 1.6, 1.6, 1.4, 1, 0.5];
   const evRates = [['click_wa', 0.05], ['click_num', 0.012], ['RC Sent Form 2026', 0.006], ['pay_success', 0.002]];
@@ -1196,7 +1210,7 @@ function demoData() {
   ga_ev.sort((a, b) => a.m.localeCompare(b.m));
   return {
     version: 1, project: 'Rentacars', base_currency: 'USD', generated_at: new Date().toISOString(),
-    sources: { meta: true, google: true }, errors: [], ads, deals, stages, ga_hr, ga_ev, crm_url: '',
+    sources: { meta: true, google: true, yandex: true }, errors: [], ads, deals, stages, ga_hr, ga_ev, crm_url: '',
     categories: { 2: 'Отдел продаж Алматы', 3: 'Отдел продаж Шымкент', 5: 'Отдел продаж Астана' },
     pipeline_rules: {
       rules: [
@@ -1204,7 +1218,7 @@ function demoData() {
         { match: ['шымкент', 'shymkent'], pipeline: 3 },
         { match: ['алматы', 'almaty', 'alma'], pipeline: 2 },
       ],
-      default: { meta: 2, google: null },
+      default: { meta: 2, google: null, yandex: 2 },
     },
   };
 }

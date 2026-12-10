@@ -456,6 +456,45 @@ def fetch_google_api(cfg: dict, d_from: dt.date, d_to: dt.date, rates: Rates) ->
 
 
 # --------------------------------------------------------------------------- #
+# Яндекс Директ: выгрузка «Мастер отчетов» из секрета YANDEX_DIRECT_ROWS
+# --------------------------------------------------------------------------- #
+
+def load_yandex_import(rates: Rates) -> tuple:
+    """Строки рекламы Яндекс Директа из выгрузки: (строки, первый день, последний день)."""
+    try:
+        j = json.loads(env("YANDEX_DIRECT_ROWS"))
+        rows_in = j["rows"]
+    except (ValueError, KeyError, TypeError):
+        raise RuntimeError("YANDEX_DIRECT_ROWS — не выгрузка Яндекс Директа (перезапустите scripts/yandex_import.ps1)") from None
+    ycfg = CONFIG.get("yandex", {})
+    cur = (j.get("currency") or ycfg.get("currency") or CONFIG["base_currency"]).upper()
+    norm = lambda s: " ".join(str(s).lower().replace("ё", "е").split())
+    goals = {norm(g): g for g in ycfg.get("conversion_goals") or []}
+    out, days = [], []
+    for r in rows_in:
+        d = str(r.get("d") or "")[:10]
+        if not d:
+            continue
+        days.append(d)
+        x = {}
+        for k, v in (r.get("g") or {}).items():
+            g = goals.get(norm(k))
+            if g and num(v):
+                x[g] = x.get(g, 0) + num(v)
+        sp = num(r.get("sp"))
+        row = {"d": d, "s": "yandex", "c": r.get("c") or "(без названия)",
+               "sp": round(rates.to_base(sp, d, cur), 4) if sp else 0.0,
+               "im": int(num(r.get("im"))), "cl": int(num(r.get("cl"))), "cv": round(sum(x.values()), 2)}
+        if x:
+            row["x"] = x
+        if row["sp"] or row["im"] or row["cl"] or row["cv"]:
+            out.append(row)
+    d_from = str(j.get("from") or (min(days) if days else ""))[:10]
+    d_to = str(j.get("to") or (max(days) if days else ""))[:10]
+    return out, d_from, d_to
+
+
+# --------------------------------------------------------------------------- #
 # Google Analytics 4 (Data API)
 # --------------------------------------------------------------------------- #
 
@@ -584,6 +623,12 @@ def bx(method: str, params: dict) -> dict:
             raise RuntimeError(f"Bitrix {method}: {j.get('error')} {j.get('error_description', '')}")
         return j
     raise RuntimeError(f"Bitrix {method}: превышен лимит запросов")
+
+
+def channel_rules_sig() -> str:
+    rules = CONFIG["bitrix"].get("channel_rules", {})
+    clean = {ch: {k: v for k, v in r.items() if not k.startswith("_")} for ch, r in rules.items()}
+    return hashlib.sha1(json.dumps(clean, sort_keys=True, ensure_ascii=False).encode()).hexdigest()[:12]
 
 
 def channel_of(deal: dict) -> str:
@@ -742,6 +787,10 @@ def fetch_bitrix(prev: dict, rates: Rates, full: bool) -> tuple:
     rev_field = resolve_revenue_field()
     if not full and prev.get("deals") and prev.get("revenue_field") != rev_field:
         log(f"  Битрикс24: сменилось поле выручки ({prev.get('revenue_field') or 'OPPORTUNITY'} → {rev_field}) — перезагружаю все сделки")
+        full = True
+    if not full and prev.get("deals") and prev.get("channel_rules_sig") != channel_rules_sig():
+        # канал сделки считается по UTM/источнику при загрузке — после смены правил пересчитываем все сделки
+        log("  Битрикс24: изменились правила каналов (channel_rules) — перезагружаю все сделки")
         full = True
     prev_deals = {d["id"]: d for d in prev.get("deals", [])}
     deals = {} if full else dict(prev_deals)
@@ -941,6 +990,19 @@ def main():
         ads = [a for a in ads if not (a["s"] == source and a["d"] >= lo)] + fresh
         log(f"{source}: {len(fresh)} строк")
 
+    # Яндекс Директ — из выгрузки отчёта: дни выгрузки заменяются, остальные месяцы остаются из прошлых данных
+    if CONFIG.get("yandex", {}).get("enabled"):
+        if env("YANDEX_DIRECT_ROWS"):
+            try:
+                y_rows, y_from, y_to = load_yandex_import(rates)
+                ads = [a for a in ads if not (a["s"] == "yandex" and y_from <= a["d"] <= y_to)] + y_rows
+                log(f"yandex: выгрузка {y_from} … {y_to}, {len(y_rows)} строк")
+            except Exception as e:
+                errors.append(f"yandex: {e}")
+                log(f"ОШИБКА yandex: {e}")
+        else:
+            log("yandex: нет выгрузки (секрет YANDEX_DIRECT_ROWS) — пропускаю")
+
     deals, stages, categories = prev.get("deals", []), prev.get("stages", {}), prev.get("categories", {})
     revenue_field = prev.get("revenue_field")
     bitrix_synced = prev.get("bitrix_synced_at")
@@ -991,10 +1053,14 @@ def main():
         "base_currency": CONFIG["base_currency"],
         "generated_at": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
         "bitrix_synced_at": bitrix_synced,
-        "sources": {s: bool(CONFIG.get(s, {}).get("enabled")) for s in ("meta", "google")},
+        "sources": {s: bool(CONFIG.get(s, {}).get("enabled")) for s in ("meta", "google", "yandex")},
         "ads_via": ads_via,
-        "conversion_labels": {s: list(CONFIG.get(s, {}).get("conversion_fields", {}).values())
-                              for s in ("meta", "google")},
+        "conversion_labels": {**{s: list(CONFIG.get(s, {}).get("conversion_fields", {}).values())
+                                 for s in ("meta", "google")},
+                              "yandex": list(CONFIG.get("yandex", {}).get("conversion_goals") or [])},
+        # правила каналов, по которым посчитаны сделки (меняются — сделки перезагружаются)
+        "channel_rules_sig": channel_rules_sig() if bitrix_synced and bitrix_synced != prev.get("bitrix_synced_at")
+                             else prev.get("channel_rules_sig"),
         "errors": errors + WARNINGS,
         "revenue_field": revenue_field,
         "ads": ads,
