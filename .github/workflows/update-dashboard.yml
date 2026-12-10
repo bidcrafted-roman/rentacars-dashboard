@@ -47,6 +47,7 @@ jobs:
           GOOGLE_ADS_SA_KEY: ${{ secrets.GOOGLE_ADS_SA_KEY }}
           GA4_OAUTH_CLIENT: ${{ secrets.GA4_OAUTH_CLIENT }}
           GA4_OAUTH_REFRESH_TOKEN: ${{ secrets.GA4_OAUTH_REFRESH_TOKEN }}
+          YANDEX_DIRECT_TOKEN: ${{ secrets.YANDEX_DIRECT_TOKEN }}
           YANDEX_DIRECT_ROWS: ${{ secrets.YANDEX_DIRECT_ROWS }}
           BITRIX_WEBHOOK_URL: ${{ secrets.BITRIX_WEBHOOK_URL }}
           DASHBOARD_PASSWORD: ${{ secrets.DASHBOARD_PASSWORD }}

@@ -469,7 +469,7 @@ def load_yandex_import(rates: Rates) -> tuple:
     ycfg = CONFIG.get("yandex", {})
     cur = (j.get("currency") or ycfg.get("currency") or CONFIG["base_currency"]).upper()
     norm = lambda s: " ".join(str(s).lower().replace("ё", "е").split())
-    goals = {norm(g): g for g in ycfg.get("conversion_goals") or []}
+    goals = {norm(g): g for g in (ycfg.get("goals") or {}).values()}
     out, days = [], []
     for r in rows_in:
         d = str(r.get("d") or "")[:10]
@@ -492,6 +492,80 @@ def load_yandex_import(rates: Rates) -> tuple:
     d_from = str(j.get("from") or (min(days) if days else ""))[:10]
     d_to = str(j.get("to") or (max(days) if days else ""))[:10]
     return out, d_from, d_to
+
+
+def fetch_yandex_api(cfg: dict, d_from: dt.date, d_to: dt.date, rates: Rates) -> list:
+    """Статистика кампаний по дням из Reports API Яндекс Директа (v5)."""
+    goals = {str(k): v for k, v in (cfg.get("goals") or {}).items()}
+    model = cfg.get("attribution_model") or "AUTO"
+    params = {
+        "SelectionCriteria": {"DateFrom": d_from.isoformat(), "DateTo": d_to.isoformat()},
+        "FieldNames": ["Date", "CampaignName", "Impressions", "Clicks", "Cost"] + (["Conversions"] if goals else []),
+        "ReportName": f"rentacars {d_from} {d_to} {int(time.time())}",
+        "ReportType": "CAMPAIGN_PERFORMANCE_REPORT",
+        "DateRangeType": "CUSTOM_DATE",
+        "Format": "TSV",
+        "IncludeVAT": "YES" if cfg.get("include_vat", True) else "NO",
+    }
+    if goals:
+        params["Goals"] = list(goals)[:10]
+        params["AttributionModels"] = [model]
+    headers = {
+        "Authorization": f"Bearer {env('YANDEX_DIRECT_TOKEN')}",
+        "Accept-Language": "ru",
+        "processingMode": "auto",
+        "returnMoneyInMicros": "false",
+        "skipReportHeader": "true",
+        "skipReportSummary": "true",
+    }
+    if cfg.get("client_login"):
+        headers["Client-Login"] = cfg["client_login"]
+    deadline = time.time() + 15 * 60
+    while True:
+        r = session.post("https://api.direct.yandex.com/json/v5/reports", json={"params": params},
+                         headers=headers, timeout=120)
+        if r.status_code == 200:
+            break
+        if r.status_code in (201, 202) and time.time() < deadline:
+            time.sleep(min(60, max(2, int(num(r.headers.get("retryIn")) or 5))))
+            continue
+        try:
+            e = r.json().get("error", {})
+            msg = f"{e.get('error_string', '')} {e.get('error_detail', '')}".strip()
+        except ValueError:
+            msg = r.text[:200]
+        if r.status_code in (201, 202):
+            msg = "отчёт не успел сформироваться за 15 минут"
+        raise RuntimeError(f"Reports API: HTTP {r.status_code} {msg}".strip())
+
+    cur = (cfg.get("currency") or CONFIG["base_currency"]).upper()
+    lines = r.content.decode("utf-8").splitlines()
+    if not lines:
+        return []
+    head = lines[0].split("\t")
+    idx = {h: i for i, h in enumerate(head)}
+    conv_cols = [(i, h.split("_")[1]) for i, h in enumerate(head) if h.startswith("Conversions_")]
+    out = []
+    for line in lines[1:]:
+        v = line.split("\t")
+        if len(v) < len(head):
+            continue
+        val = lambda name: num(v[idx[name]].replace("--", "")) if name in idx else 0
+        date = v[idx["Date"]]
+        x = {}
+        for i, gid in conv_cols:
+            n = num(v[i].replace("--", ""))
+            if n and gid in goals:
+                x[goals[gid]] = x.get(goals[gid], 0) + n
+        sp = val("Cost")
+        row = {"d": date, "s": "yandex", "c": v[idx["CampaignName"]] or "(без названия)",
+               "sp": round(rates.to_base(sp, date, cur), 4) if sp else 0.0,
+               "im": int(val("Impressions")), "cl": int(val("Clicks")), "cv": round(sum(x.values()), 2)}
+        if x:
+            row["x"] = x
+        if row["sp"] or row["im"] or row["cl"] or row["cv"]:
+            out.append(row)
+    return out
 
 
 # --------------------------------------------------------------------------- #
@@ -990,8 +1064,25 @@ def main():
         ads = [a for a in ads if not (a["s"] == source and a["d"] >= lo)] + fresh
         log(f"{source}: {len(fresh)} строк")
 
-    # Яндекс Директ — из выгрузки отчёта: дни выгрузки заменяются, остальные месяцы остаются из прошлых данных
-    if CONFIG.get("yandex", {}).get("enabled"):
+    # Яндекс Директ: Reports API, а без токена или при ошибке — выгрузка отчёта
+    # (дни выгрузки заменяются, остальные месяцы остаются из прошлых данных)
+    ycfg = CONFIG.get("yandex", {})
+    y_done = False
+    if ycfg.get("enabled") and ycfg.get("source") == "api" and env("YANDEX_DIRECT_TOKEN"):
+        have = any(a["s"] == "yandex" for a in ads) and prev_via.get("yandex") == "yandex_api"
+        d_from = start_date if (full or not have) else max(start_date, today - dt.timedelta(days=days))
+        log(f"yandex: загрузка {d_from} … {today} (Yandex Direct API)")
+        try:
+            fresh = fetch_yandex_api(ycfg, d_from, today, rates)
+            lo = d_from.isoformat()
+            ads = [a for a in ads if not (a["s"] == "yandex" and a["d"] >= lo)] + fresh
+            ads_via["yandex"] = "yandex_api"
+            y_done = True
+            log(f"yandex: {len(fresh)} строк")
+        except Exception as e:
+            errors.append(f"yandex (Yandex Direct API): {e}")
+            log(f"ОШИБКА yandex (Yandex Direct API): {e}")
+    if ycfg.get("enabled") and not y_done:
         if env("YANDEX_DIRECT_ROWS"):
             try:
                 y_rows, y_from, y_to = load_yandex_import(rates)
@@ -1057,7 +1148,7 @@ def main():
         "ads_via": ads_via,
         "conversion_labels": {**{s: list(CONFIG.get(s, {}).get("conversion_fields", {}).values())
                                  for s in ("meta", "google")},
-                              "yandex": list(CONFIG.get("yandex", {}).get("conversion_goals") or [])},
+                              "yandex": list((CONFIG.get("yandex", {}).get("goals") or {}).values())},
         # правила каналов, по которым посчитаны сделки (меняются — сделки перезагружаются)
         "channel_rules_sig": channel_rules_sig() if bitrix_synced and bitrix_synced != prev.get("bitrix_synced_at")
                              else prev.get("channel_rules_sig"),
