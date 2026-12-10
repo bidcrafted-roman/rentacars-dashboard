@@ -52,7 +52,8 @@ def log(*args):
 
 
 def env(name, default=""):
-    return (os.environ.get(name) or default).strip()
+    # секреты, записанные из Windows PowerShell 5.1, могут начинаться с невидимого BOM
+    return (os.environ.get(name) or default).strip().lstrip("﻿").strip()
 
 
 def daterange(d_from, d_to):

@@ -8,6 +8,7 @@ param(
   [string]$File,
   [string]$Repo = 'bidcrafted-roman/rentacars-dashboard',
   [string]$Currency,
+  [string]$OutFile,
   [switch]$DryRun
 )
 $ErrorActionPreference = 'Stop'
@@ -109,12 +110,18 @@ $bytes = [Text.Encoding]::UTF8.GetByteCount($json)
 Write-Host ("Выгрузка: {0} … {1}, строк {2}, кампаний {3}, расход {4:N0} {5}, клики {6:N0}, размер {7:N0} байт" -f `
   $from, $to, $rows.Count, (($rows | ForEach-Object { $_.c } | Sort-Object -Unique).Count), $sumSp, $Currency, $sumCl, $bytes)
 if ($bytes -gt 47000) { throw 'Выгрузка больше лимита секрета GitHub (48 КБ) — выгрузите период покороче (например, один месяц).' }
+if ($OutFile) { [IO.File]::WriteAllText($OutFile, $json, (New-Object Text.UTF8Encoding $false)); Write-Host "JSON сохранён в $OutFile" }
 if ($DryRun) { Write-Host 'Проверка без записи (-DryRun) — секрет не изменён.'; return }
 
 $gh = (Get-Command gh -ErrorAction SilentlyContinue).Source
 if (-not $gh) { $gh = 'C:\Program Files\GitHub CLI\gh.exe' }
 if (-not (Test-Path $gh)) { throw 'Не найден GitHub CLI (gh)' }
-$OutputEncoding = New-Object Text.UTF8Encoding $false  # иначе PowerShell 5.1 передаст кириллицу в gh как «?»
-$json | & $gh secret set YANDEX_DIRECT_ROWS --repo $Repo
-if ($LASTEXITCODE) { throw 'Не удалось записать секрет YANDEX_DIRECT_ROWS' }
+# PowerShell 5.1 при передаче по конвейеру портит кириллицу (или добавляет BOM) — отдаём gh файл как stdin
+$tmp = [IO.Path]::GetTempFileName()
+try {
+  [IO.File]::WriteAllText($tmp, $json, (New-Object Text.UTF8Encoding $false))
+  $p = Start-Process -FilePath $gh -ArgumentList @('secret', 'set', 'YANDEX_DIRECT_ROWS', '--repo', $Repo) `
+    -RedirectStandardInput $tmp -NoNewWindow -Wait -PassThru
+  if ($p.ExitCode) { throw 'Не удалось записать секрет YANDEX_DIRECT_ROWS' }
+} finally { Remove-Item -LiteralPath $tmp -ErrorAction SilentlyContinue }
 Write-Host 'Секрет YANDEX_DIRECT_ROWS записан. Данные появятся в дашборде после следующего обновления.'
