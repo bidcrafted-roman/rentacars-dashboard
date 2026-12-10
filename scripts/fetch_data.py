@@ -667,6 +667,9 @@ def fetch_first_messages(deals: list, today: dt.date) -> None:
     acfg = CONFIG.get("attribution", {})
     days = int(acfg.get("message_days", 60))
     since = (today - dt.timedelta(days=days)).strftime("%Y%m%d")
+    fixed = str(acfg.get("message_since") or "").replace("-", "")
+    if fixed.isdigit() and len(fixed) == 8:
+        since = min(since, fixed)  # разовое чтение более старых сделок; прочитанные коды сохраняются
     prefixes = tuple(acfg.get("message_source_prefixes", ["WZ", "9|WZ", "2|WZ"]))
     lead_re = re.compile(CONFIG.get("ga4", {}).get("lead_code_regex", r"RC-[A-Z0-9]{4,6}"))
     promo = {k.upper(): v for k, v in (acfg.get("promo_codes") or {}).items()}
@@ -678,7 +681,7 @@ def fetch_first_messages(deals: list, today: dt.date) -> None:
             and (str(d.get("sid") or "").startswith(prefixes) or d.get("cat") in msg_cats)]
     if not todo:
         return
-    log("  Битрикс24: первые сообщения WhatsApp")
+    log(f"  Битрикс24: первые сообщения WhatsApp — {len(todo)} сделок с {since[:4]}-{since[4:6]}-{since[6:]}")
     for i in range(0, len(todo), 50):
         part = todo[i:i + 50]
         res = bx_batch({str(d["id"]): ("crm.timeline.comment.list",

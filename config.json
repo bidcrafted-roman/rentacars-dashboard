@@ -52,6 +52,8 @@
     "_site_whatsapp_comment": "Whatsapp 77066080816 и Max 77066080816 — номер с сайта",
     "time_window_min": [-10, 2],
     "message_days": 60,
+    "message_since": "2026-10-01",
+    "_message_since_comment": "Первые сообщения читаются у сделок, созданных с этой даты или за последние message_days дней (берётся более ранняя граница). Каждая сделка читается один раз, найденные коды сохраняются.",
     "message_source_prefixes": ["WZ", "9|WZ", "2|WZ", "RC_GENERATOR"],
     "_prefixes_comment": "Источники Битрикс24, у сделок которых читаются первые сообщения клиента. RC_GENERATOR — Whatsapp 77052220091 (номер туров).",
     "message_pipelines": [20],
