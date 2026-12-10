@@ -313,10 +313,11 @@ def fetch_meta_api(cfg: dict, d_from: dt.date, d_to: dt.date, rates: Rates) -> l
         log(f"  meta (API): {start} … {end}")
         params = {
             "access_token": token,
-            "level": "adset",
+            "level": "ad",
             "time_increment": 1,
             "time_range": json.dumps({"since": start.isoformat(), "until": end.isoformat()}),
-            "fields": "date_start,campaign_name,adset_name,spend,impressions,clicks,inline_link_clicks,actions,account_currency",
+            "fields": "date_start,campaign_name,adset_name,ad_id,ad_name,spend,impressions,clicks,inline_link_clicks,"
+                      "actions,account_currency",
             "use_unified_attribution_setting": "true",
             "limit": 500,
         }
@@ -338,6 +339,8 @@ def fetch_meta_api(cfg: dict, d_from: dt.date, d_to: dt.date, rates: Rates) -> l
         row = {
             "d": date, "s": "meta", "c": r.get("campaign_name") or "(без названия)",
             "a": r.get("adset_name") or "",
+            "aid": str(r.get("ad_id") or ""),
+            "ad": r.get("ad_name") or "",
             "sp": round(rates.to_base(num(r.get("spend")), date, cur), 4),
             "im": int(num(r.get("impressions"))),
             "cl": int(num(r.get("inline_link_clicks") if link_clicks else r.get("clicks"))),
@@ -598,6 +601,86 @@ def resolve_revenue_field() -> str:
     return code
 
 
+MESSAGE_KEYS = ("fm", "lc", "pc", "mc", "fb")
+
+
+def bx_batch(cmds: dict) -> dict:
+    """Пакетный вызов REST Битрикс24 (до 50 команд). cmds: {ключ: (метод, параметры)}."""
+    from urllib.parse import urlencode
+
+    def flat(prefix, v, out):
+        if isinstance(v, dict):
+            for k, x in v.items():
+                flat(f"{prefix}[{k}]" if prefix else k, x, out)
+        elif isinstance(v, (list, tuple)):
+            for i, x in enumerate(v):
+                flat(f"{prefix}[{i}]", x, out)
+        else:
+            out.append((prefix, v))
+        return out
+
+    cmd = {k: f"{m}?{urlencode(flat('', p, []))}" for k, (m, p) in cmds.items()}
+    j = bx("batch", {"halt": 0, "cmd": cmd})
+    return (j.get("result") or {}).get("result") or {}
+
+
+def first_message_text(comments: list) -> str:
+    """Текст первых сообщений клиента из комментариев Wazzup в таймлайне сделки (до 3 сообщений)."""
+    texts = []
+    for c in sorted(comments or [], key=lambda c: c.get("CREATED") or ""):
+        t = str(c.get("COMMENT") or "")
+        t = re.sub(r"\[img\].*?\[/img\]", "", t, flags=re.S)
+        t = re.sub(r"\[/?[a-zA-Z]+[^\]]*\]", "", t).replace("&nbsp;", " ")
+        if "по обращению в" in t:  # сообщения клиента; ответы менеджеров начинаются с имени сотрудника
+            texts.append(t.split(":", 1)[-1])
+        if len(texts) >= 3:
+            break
+    return " ".join(texts)
+
+
+def fetch_first_messages(deals: list, today: dt.date) -> None:
+    """Для сделок из WhatsApp читает первые сообщения клиента и сохраняет только найденные коды:
+    lc — код заявки сайта, pc — промокод сайта, mc — код объявления Meta, fb — ссылка fb.me (реклама Meta)."""
+    acfg = CONFIG.get("attribution", {})
+    days = int(acfg.get("message_days", 60))
+    since = (today - dt.timedelta(days=days)).strftime("%Y%m%d")
+    prefixes = tuple(acfg.get("message_source_prefixes", ["WZ", "9|WZ", "2|WZ"]))
+    lead_re = re.compile(CONFIG.get("ga4", {}).get("lead_code_regex", r"RC-[A-Z0-9]{4,6}"))
+    promo = {k.upper(): v for k, v in (acfg.get("promo_codes") or {}).items()}
+    promo_re = re.compile(r"\b(" + "|".join(map(re.escape, promo)) + r")\b", re.I) if promo else None
+    meta_re = re.compile(acfg.get("meta_ad_code_regex", r"\(M(\d{1,4})\)"))
+
+    todo = [d for d in deals if not d.get("fm") and (d.get("tm") or "")[:8] >= since
+            and str(d.get("sid") or "").startswith(prefixes)]
+    if not todo:
+        return
+    log("  Битрикс24: первые сообщения WhatsApp")
+    for i in range(0, len(todo), 50):
+        part = todo[i:i + 50]
+        res = bx_batch({str(d["id"]): ("crm.timeline.comment.list",
+                                        {"filter": {"ENTITY_TYPE": "deal", "ENTITY_ID": d["id"]},
+                                         "order": {"CREATED": "ASC"}}) for d in part})
+        for d in part:
+            comments = res.get(str(d["id"]))
+            if comments is None:
+                continue  # команда не выполнилась — попробуем в следующий раз
+            text = first_message_text(comments)
+            d["fm"] = 1
+            m = lead_re.search(text.upper())
+            if m:
+                d["lc"] = m.group(0)
+            if promo_re:
+                m = promo_re.search(text)
+                if m:
+                    d["pc"] = m.group(1).upper()
+            m = meta_re.search(text)
+            if m:
+                d["mc"] = "M" + m.group(1)
+            if "fb.me/" in text:
+                d["fb"] = 1
+        time.sleep(0.5)
+
+
 def local_minute(s: str) -> str:
     """'2026-12-10T14:32:05+05:00' → '202612101432' в часовом поясе отчётов GA4 (config ga4.utc_offset_hours)."""
     try:
@@ -633,7 +716,8 @@ def fetch_bitrix(prev: dict, rates: Rates, full: bool) -> tuple:
     if not full and prev.get("deals") and prev.get("revenue_field") != rev_field:
         log(f"  Битрикс24: сменилось поле выручки ({prev.get('revenue_field') or 'OPPORTUNITY'} → {rev_field}) — перезагружаю все сделки")
         full = True
-    deals = {} if full else {d["id"]: d for d in prev.get("deals", [])}
+    prev_deals = {d["id"]: d for d in prev.get("deals", [])}
+    deals = {} if full else dict(prev_deals)
     last_sync = None if full else prev.get("bitrix_synced_at")
 
     flt = {}
@@ -679,6 +763,12 @@ def fetch_bitrix(prev: dict, rates: Rates, full: bool) -> tuple:
                 "tm": local_minute(d.get("DATE_CREATE") or ""),
                 "sid": d.get("SOURCE_ID") or "",
             }
+            # признаки из первого сообщения клиента считываются один раз — переносим их при обновлении сделки
+            old = prev_deals.get(last_id)
+            if old:
+                for k in MESSAGE_KEYS:
+                    if k in old:
+                        deals[last_id][k] = old[k]
             n += 1
         if len(batch) < 50:
             break
@@ -763,8 +853,10 @@ def main():
         fresh = None
         for i, via in enumerate(candidates):
             if i == 0:
-                # при смене источника данных перезагружаем всю историю
+                # при смене источника данных (или если в истории Meta нет уровня объявлений) — перезагружаем всё
                 have = exists and prev_via.get(source, "windsor") == via
+                if via == "meta_api":
+                    have = have and all("aid" in a for a in ads if a["s"] == "meta")
             else:
                 # запасной источник только догружает свежие дни, историю не трогаем
                 have = exists
@@ -800,6 +892,11 @@ def main():
             started = dt.datetime.now(dt.timezone.utc).replace(tzinfo=None).isoformat(timespec="seconds")
             deals, stages, categories, revenue_field = fetch_bitrix(prev, rates, full)
             bitrix_synced = started
+            try:
+                fetch_first_messages(deals, today)
+            except Exception as e:
+                errors.append(f"bitrix (сообщения WhatsApp): {e}")
+                log(f"ОШИБКА чтения сообщений: {e}")
         except Exception as e:
             errors.append(f"bitrix: {e}")
             log(f"ОШИБКА Битрикс24: {e}")
