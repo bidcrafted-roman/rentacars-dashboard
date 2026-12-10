@@ -372,6 +372,29 @@ def google_access_token(scope: str = "https://www.googleapis.com/auth/adwords") 
     return creds.token
 
 
+def ga4_access_token() -> str:
+    """GA4: OAuth-доступ пользователя (секреты GA4_OAUTH_CLIENT + GA4_OAUTH_REFRESH_TOKEN, см. scripts/ga4_oauth_setup.ps1),
+    без них — сервисный аккаунт из GOOGLE_ADS_SA_KEY."""
+    refresh = env("GA4_OAUTH_REFRESH_TOKEN")
+    if not refresh:
+        return google_access_token("https://www.googleapis.com/auth/analytics.readonly")
+    try:
+        c = json.loads(env("GA4_OAUTH_CLIENT"))
+        c = c.get("installed") or c.get("web") or c
+        cid, secret = c["client_id"], c["client_secret"]
+    except (ValueError, KeyError, TypeError, AttributeError):
+        raise RuntimeError("GA4_OAUTH_CLIENT — не JSON OAuth-клиента Google") from None
+    r = requests.post("https://oauth2.googleapis.com/token", timeout=30, data={
+        "client_id": cid, "client_secret": secret, "refresh_token": refresh, "grant_type": "refresh_token"})
+    if r.status_code != 200:
+        try:
+            err = r.json().get("error", "")
+        except ValueError:
+            err = ""
+        raise RuntimeError(f"OAuth-токен GA4 не обновился: HTTP {r.status_code} {err}".strip())
+    return r.json()["access_token"]
+
+
 def fetch_google_api(cfg: dict, d_from: dt.date, d_to: dt.date, rates: Rates) -> list:
     """Дневная статистика кампаний из Google Ads API (GoogleAdsService.searchStream)."""
     ver = cfg.get("api_version", "v26")
@@ -485,7 +508,7 @@ def short_path(url: str) -> str:
 def fetch_ga4(cfg: dict, prev: dict, full: bool, today: dt.date) -> tuple:
     """Ключевые события по минутам (вся история) и сессии по часам (последние hourly_days дней)."""
     pid = str(cfg["property_id"])
-    token = google_access_token("https://www.googleapis.com/auth/analytics.readonly")
+    token = ga4_access_token()
     start = dt.date.fromisoformat(cfg.get("start_date") or CONFIG["start_date"])
     refresh = int(cfg.get("refresh_days", 3))
     hourly_from = today - dt.timedelta(days=int(cfg.get("hourly_days", 120)))
@@ -907,7 +930,7 @@ def main():
     ga_cfg = CONFIG.get("ga4", {})
     ga_ev, ga_hr = prev.get("ga_ev", []), prev.get("ga_hr", [])
     ga_property = prev.get("ga_property")
-    if ga_cfg.get("enabled") and ga_cfg.get("property_id") and env("GOOGLE_ADS_SA_KEY"):
+    if ga_cfg.get("enabled") and ga_cfg.get("property_id") and (env("GA4_OAUTH_REFRESH_TOKEN") or env("GOOGLE_ADS_SA_KEY")):
         try:
             ga_ev, ga_hr = fetch_ga4(ga_cfg, prev, full, today)
             ga_property = str(ga_cfg["property_id"])

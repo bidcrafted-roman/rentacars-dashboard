@@ -38,7 +38,7 @@
     "enabled": true,
     "property_id": "459693075",
     "utc_offset_hours": 5,
-    "_comment": "GA4 «RentaCars new» (поток G-GZKSMB2JE5). Доступ: сервисный аккаунт из GOOGLE_ADS_SA_KEY с ролью «Читатель».",
+    "_comment": "GA4 «RentaCars new» (поток G-GZKSMB2JE5). Доступ: OAuth (секреты GA4_OAUTH_CLIENT + GA4_OAUTH_REFRESH_TOKEN, scripts/ga4_oauth_setup.ps1), иначе сервисный аккаунт из GOOGLE_ADS_SA_KEY.",
     "key_events": ["click_wa", "wa_lead", "click_num", "click_instagram", "RC Sent Form 2026", "pay_success", "form_bron", "form_contacts", "purchase"],
     "hourly_days": 120,
     "refresh_days": 3,

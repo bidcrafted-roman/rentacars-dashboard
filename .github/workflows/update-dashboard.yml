@@ -45,6 +45,8 @@ jobs:
           WINDSOR_API_KEY: ${{ secrets.WINDSOR_API_KEY }}
           META_ACCESS_TOKEN: ${{ secrets.META_ACCESS_TOKEN }}
           GOOGLE_ADS_SA_KEY: ${{ secrets.GOOGLE_ADS_SA_KEY }}
+          GA4_OAUTH_CLIENT: ${{ secrets.GA4_OAUTH_CLIENT }}
+          GA4_OAUTH_REFRESH_TOKEN: ${{ secrets.GA4_OAUTH_REFRESH_TOKEN }}
           BITRIX_WEBHOOK_URL: ${{ secrets.BITRIX_WEBHOOK_URL }}
           DASHBOARD_PASSWORD: ${{ secrets.DASHBOARD_PASSWORD }}
           PREV_DATA_URL: ${{ steps.pages.outputs.base_url }}/data/data.enc.json
