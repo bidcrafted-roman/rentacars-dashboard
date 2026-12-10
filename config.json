@@ -6,7 +6,14 @@
 
   "meta": {
     "enabled": true,
+    "source": "meta_api",
+    "_source_comment": "meta_api — напрямую из Meta Marketing API (секрет META_ACCESS_TOKEN); без токена — через Windsor.ai",
+    "api_version": "v24.0",
     "account_id": "340120291949079",
+    "conversion_actions": {
+      "lead": "Лиды",
+      "onsite_conversion.messaging_conversation_started_7d": "Переписки"
+    },
     "clicks_field": "link_clicks",
     "conversion_fields": {
       "actions_lead": "Лиды",

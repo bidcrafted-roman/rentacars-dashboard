@@ -264,6 +264,93 @@ def fetch_ads(source: str, cfg: dict, d_from: dt.date, d_to: dt.date, rates: Rat
 
 
 # --------------------------------------------------------------------------- #
+# Реклама: Meta Marketing API напрямую
+# --------------------------------------------------------------------------- #
+
+def graph_get(url: str, params: dict = None) -> dict:
+    """GET к Graph API. Текст ошибок не содержит токен (он передаётся в параметрах запроса)."""
+    for attempt in range(6):
+        try:
+            r = session.get(url, params=params, timeout=300)
+        except requests.RequestException as e:
+            if attempt < 5:
+                time.sleep(5 * (attempt + 1))
+                continue
+            raise RuntimeError(f"Meta API недоступен ({type(e).__name__})") from None
+        try:
+            j = r.json()
+        except ValueError:
+            j = {}
+        err = j.get("error") if isinstance(j, dict) else None
+        if err:
+            code = err.get("code")
+            if code in (4, 17, 32, 613, 80000, 80004) or err.get("is_transient"):
+                time.sleep(30 * (attempt + 1))  # лимиты запросов — ждём и повторяем
+                continue
+            raise RuntimeError(f"Meta API: {err.get('message')} (code {code}, subcode {err.get('error_subcode')})")
+        if r.status_code >= 500:
+            time.sleep(10 * (attempt + 1))
+            continue
+        if r.status_code != 200:
+            raise RuntimeError(f"Meta API: HTTP {r.status_code}")
+        return j
+    raise RuntimeError("Meta API: превышен лимит запросов, попробуйте позже")
+
+
+def fetch_meta_api(cfg: dict, d_from: dt.date, d_to: dt.date, rates: Rates) -> list:
+    """Дневная статистика по группам объявлений из Meta Marketing API (insights, level=adset)."""
+    token = env("META_ACCESS_TOKEN")
+    ver = cfg.get("api_version", "v24.0")
+    acc = str(cfg["account_id"]).replace("act_", "")
+    url = f"https://graph.facebook.com/{ver}/act_{acc}/insights"
+    link_clicks = cfg.get("clicks_field", "link_clicks") == "link_clicks"
+    actions = cfg.get("conversion_actions") or {"lead": "Лиды"}
+
+    rows = []
+    start = d_from
+    while start <= d_to:
+        end = min(start + dt.timedelta(days=30), d_to)
+        log(f"  meta (API): {start} … {end}")
+        params = {
+            "access_token": token,
+            "level": "adset",
+            "time_increment": 1,
+            "time_range": json.dumps({"since": start.isoformat(), "until": end.isoformat()}),
+            "fields": "date_start,campaign_name,adset_name,spend,impressions,clicks,inline_link_clicks,actions,account_currency",
+            "use_unified_attribution_setting": "true",
+            "limit": 500,
+        }
+        j = graph_get(url, params)
+        while True:
+            rows += j.get("data", [])
+            nxt = (j.get("paging") or {}).get("next")
+            if not nxt:
+                break
+            j = graph_get(nxt)
+        start = end + dt.timedelta(days=1)
+
+    out = []
+    for r in rows:
+        date = r.get("date_start")
+        cur = r.get("account_currency") or CONFIG["base_currency"]
+        acts = {a.get("action_type"): num(a.get("value")) for a in r.get("actions") or []}
+        x = {label: acts.get(t, 0.0) for t, label in actions.items() if acts.get(t)}
+        row = {
+            "d": date, "s": "meta", "c": r.get("campaign_name") or "(без названия)",
+            "a": r.get("adset_name") or "",
+            "sp": round(rates.to_base(num(r.get("spend")), date, cur), 4),
+            "im": int(num(r.get("impressions"))),
+            "cl": int(num(r.get("inline_link_clicks") if link_clicks else r.get("clicks"))),
+            "cv": round(sum(x.values()), 2),
+        }
+        if x:
+            row["x"] = {k: round(v, 2) for k, v in x.items()}
+        if row["sp"] or row["im"] or row["cl"] or row["cv"]:
+            out.append(row)
+    return out
+
+
+# --------------------------------------------------------------------------- #
 # Битрикс24
 # --------------------------------------------------------------------------- #
 
@@ -455,20 +542,30 @@ def main():
     ads = prev.get("ads", [])
     errors = []
 
+    prev_via = prev.get("ads_via", {})
+    ads_via = dict(prev_via)
     for source in ("meta", "google"):
         cfg = CONFIG.get(source, {})
         if not cfg.get("enabled") or not cfg.get("account_id"):
             continue
-        if not env("WINDSOR_API_KEY"):
-            log(f"{source}: нет WINDSOR_API_KEY — пропускаю")
+        # откуда берём данные: напрямую из Meta Marketing API или через Windsor.ai
+        if source == "meta" and cfg.get("source") == "meta_api" and env("META_ACCESS_TOKEN"):
+            via = "meta_api"
+        elif env("WINDSOR_API_KEY"):
+            via = "windsor"
+        else:
+            log(f"{source}: нет ключа API ({'META_ACCESS_TOKEN / ' if source == 'meta' else ''}WINDSOR_API_KEY) — пропускаю")
             continue
-        # для Meta нужны группы объявлений; старые строки без них — перезагружаем всю историю
-        have = any(a["s"] == source and (source != "meta" or "a" in a) for a in ads)
+        # для Meta нужны группы объявлений; при смене источника данных перезагружаем всю историю
+        have = any(a["s"] == source and (source != "meta" or "a" in a) for a in ads) \
+            and prev_via.get(source, "windsor") == via
         days = int(env("ADS_DAYS") or CONFIG.get("ads_refresh_days", 30))
         d_from = start_date if (full or not have) else max(start_date, today - dt.timedelta(days=days))
-        log(f"{source}: загрузка {d_from} … {today}")
+        log(f"{source}: загрузка {d_from} … {today} ({'Meta Marketing API' if via == 'meta_api' else 'Windsor.ai'})")
         try:
-            fresh = fetch_ads(source, cfg, d_from, today, rates)
+            fresh = fetch_meta_api(cfg, d_from, today, rates) if via == "meta_api" \
+                else fetch_ads(source, cfg, d_from, today, rates)
+            ads_via[source] = via
         except Exception as e:
             errors.append(f"{source}: {e}")
             log(f"ОШИБКА {source}: {e}")
@@ -502,6 +599,7 @@ def main():
         "generated_at": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
         "bitrix_synced_at": bitrix_synced,
         "sources": {s: bool(CONFIG.get(s, {}).get("enabled")) for s in ("meta", "google")},
+        "ads_via": ads_via,
         "conversion_labels": {s: list(CONFIG.get(s, {}).get("conversion_fields", {}).values())
                               for s in ("meta", "google")},
         "errors": errors + WARNINGS,
