@@ -14,6 +14,14 @@ param(
 $ErrorActionPreference = 'Stop'
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
+# Windows PowerShell 5.1 читает ответ Директа как Latin-1 — возвращаем кириллицу
+function Repair-Text([string]$s) {
+  if ($s -and $s -notmatch '[^\u0000-ÿ]' -and $s -match '[ÐÑ]') {
+    return [Text.Encoding]::UTF8.GetString([Text.Encoding]::GetEncoding(28591).GetBytes($s))
+  }
+  $s
+}
+
 if (-not $Login) {
   $cfgPath = Join-Path $PSScriptRoot '..\config.json'
   if (Test-Path $cfgPath) { $Login = (Get-Content -Raw -Encoding UTF8 $cfgPath | ConvertFrom-Json).yandex.client_login }
@@ -48,7 +56,7 @@ try {
     -Body ([Text.Encoding]::UTF8.GetBytes($body)) -ContentType 'application/json; charset=utf-8'
   if ($r.error) {
     $code = [int]$r.error.error_code
-    Write-Warning "Директ ответил: $($r.error.error_string) $($r.error.error_detail) (код $code)"
+    Write-Warning "Директ ответил: $(Repair-Text $r.error.error_string) $(Repair-Text $r.error.error_detail) (код $code)"
     if ($code -in 52, 53, 54) { $save = $false }  # токен недействителен или нет доступа к аккаунту
     elseif ($code -eq 58) { Write-Host 'Заявка на доступ к API ещё не одобрена — токен сохраню, данные пойдут после одобрения.' }
   } else {
@@ -60,7 +68,7 @@ try {
   if ($err -and [int]$err.error_code -eq 58) {
     Write-Host 'Заявка на доступ к API ещё не одобрена — токен сохраню, данные пойдут после одобрения.'
   } else {
-    Write-Warning "Проверка не прошла: $(if ($err) { "$($err.error_string) $($err.error_detail) (код $($err.error_code))" } else { $_.Exception.Message })"
+    Write-Warning "Проверка не прошла: $(if ($err) { "$(Repair-Text $err.error_string) $(Repair-Text $err.error_detail) (код $($err.error_code))" } else { $_.Exception.Message })"
     $save = $false
   }
 }

@@ -495,6 +495,10 @@ def load_yandex_import(rates: Rates) -> tuple:
     return out, d_from, d_to
 
 
+class YandexPending(RuntimeError):
+    """Заявка на доступ к API Директа ещё не одобрена (ошибка 58) — это ожидание, а не сбой."""
+
+
 def fetch_yandex_api(cfg: dict, d_from: dt.date, d_to: dt.date, rates: Rates) -> list:
     """Статистика кампаний по дням из Reports API Яндекс Директа (v5)."""
     goals = {str(k): v for k, v in (cfg.get("goals") or {}).items()}
@@ -530,11 +534,15 @@ def fetch_yandex_api(cfg: dict, d_from: dt.date, d_to: dt.date, rates: Rates) ->
         if r.status_code in (201, 202) and time.time() < deadline:
             time.sleep(min(60, max(2, int(num(r.headers.get("retryIn")) or 5))))
             continue
+        code = 0
         try:
             e = r.json().get("error", {})
+            code = int(num(e.get("error_code")))
             msg = f"{e.get('error_string', '')} {e.get('error_detail', '')}".strip()
-        except ValueError:
+        except (ValueError, AttributeError):
             msg = r.text[:200]
+        if code == 58:
+            raise YandexPending(msg)
         if r.status_code in (201, 202):
             msg = "отчёт не успел сформироваться за 15 минут"
         raise RuntimeError(f"Reports API: HTTP {r.status_code} {msg}".strip())
@@ -1080,6 +1088,8 @@ def main():
             ads_via["yandex"] = "yandex_api"
             y_done = True
             log(f"yandex: {len(fresh)} строк")
+        except YandexPending:
+            log("yandex: заявка на доступ к API Директа ещё не одобрена — пока беру выгрузку отчёта")
         except Exception as e:
             errors.append(f"yandex (Yandex Direct API): {e}")
             log(f"ОШИБКА yandex (Yandex Direct API): {e}")
