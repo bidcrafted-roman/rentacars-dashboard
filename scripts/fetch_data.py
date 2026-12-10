@@ -754,48 +754,62 @@ def fetch_bitrix(prev: dict, rates: Rates, full: bool) -> tuple:
     cats = CONFIG["bitrix"].get("category_ids") or []
     if cats:
         flt["@CATEGORY_ID"] = cats
+    passes = [flt]
+    # воронки, добавленные в config после прошлой загрузки: их сделки разово догружаются за всю историю
+    known = set((prev.get("categories") or {}).keys())
+    new_cats = [c for c in cats if last_sync and known and str(c) not in known]
+    if new_cats:
+        log(f"  Битрикс24: новые воронки {new_cats} — загружаю их сделки с {CONFIG['start_date']}")
+        passes.append({">=DATE_CREATE": CONFIG["start_date"], "@CATEGORY_ID": new_cats})
 
     select = ["ID", "DATE_CREATE", "CLOSEDATE", "CLOSED", "STAGE_ID", "STAGE_SEMANTIC_ID",
               "OPPORTUNITY", "CURRENCY_ID", "SOURCE_ID", "UTM_SOURCE", "UTM_MEDIUM", "UTM_CAMPAIGN", "CATEGORY_ID"]
     if rev_field not in select:
         select.append(rev_field)
-    last_id, n = 0, 0
-    while True:
-        j = bx("crm.deal.list", {"order": {"ID": "ASC"}, "filter": {**flt, ">ID": last_id},
-                                 "select": select, "start": -1})
-        batch = j.get("result", [])
-        if not batch:
-            break
-        for d in batch:
-            last_id = int(d["ID"])
-            created = (d.get("DATE_CREATE") or "")[:10]
-            closed = (d.get("CLOSEDATE") or "")[:10] if d.get("CLOSED") == "Y" else None
-            sem = d.get("STAGE_SEMANTIC_ID") or "P"
-            amount, cur = parse_money(d.get(rev_field), d.get("CURRENCY_ID") or CONFIG["base_currency"])
-            day_for_rate = closed or created
-            try:
-                amount_base = rates.to_base(amount, day_for_rate, cur) if amount else 0.0
-            except RuntimeError:
-                amount_base = 0.0
-            deals[last_id] = {
-                "id": last_id, "dc": created, "dz": closed, "st": sem, "sg": d.get("STAGE_ID"),
-                "am": round(amount_base, 2), "ch": channel_of(d),
-                "cat": int(num(d.get("CATEGORY_ID"))),
-                "uc": d.get("UTM_CAMPAIGN") or None,
-                # время создания до минуты (часовой пояс портала) и исходный источник — для склейки с GA4
-                "tm": local_minute(d.get("DATE_CREATE") or ""),
-                "sid": d.get("SOURCE_ID") or "",
-            }
-            # признаки из первого сообщения клиента считываются один раз — переносим их при обновлении сделки
-            old = prev_deals.get(last_id)
-            if old:
-                for k in MESSAGE_KEYS:
-                    if k in old:
-                        deals[last_id][k] = old[k]
-            n += 1
-        if len(batch) < 50:
-            break
-        time.sleep(0.5)
+
+    def add_deal(d: dict) -> int:
+        deal_id = int(d["ID"])
+        created = (d.get("DATE_CREATE") or "")[:10]
+        closed = (d.get("CLOSEDATE") or "")[:10] if d.get("CLOSED") == "Y" else None
+        sem = d.get("STAGE_SEMANTIC_ID") or "P"
+        amount, cur = parse_money(d.get(rev_field), d.get("CURRENCY_ID") or CONFIG["base_currency"])
+        day_for_rate = closed or created
+        try:
+            amount_base = rates.to_base(amount, day_for_rate, cur) if amount else 0.0
+        except RuntimeError:
+            amount_base = 0.0
+        deals[deal_id] = {
+            "id": deal_id, "dc": created, "dz": closed, "st": sem, "sg": d.get("STAGE_ID"),
+            "am": round(amount_base, 2), "ch": channel_of(d),
+            "cat": int(num(d.get("CATEGORY_ID"))),
+            "uc": d.get("UTM_CAMPAIGN") or None,
+            # время создания до минуты (часовой пояс портала) и исходный источник — для склейки с GA4
+            "tm": local_minute(d.get("DATE_CREATE") or ""),
+            "sid": d.get("SOURCE_ID") or "",
+        }
+        # признаки из первого сообщения клиента считываются один раз — переносим их при обновлении сделки
+        old = prev_deals.get(deal_id)
+        if old:
+            for k in MESSAGE_KEYS:
+                if k in old:
+                    deals[deal_id][k] = old[k]
+        return deal_id
+
+    n = 0
+    for pf in passes:
+        last_id = 0
+        while True:
+            j = bx("crm.deal.list", {"order": {"ID": "ASC"}, "filter": {**pf, ">ID": last_id},
+                                     "select": select, "start": -1})
+            batch = j.get("result", [])
+            if not batch:
+                break
+            for d in batch:
+                last_id = add_deal(d)
+                n += 1
+            if len(batch) < 50:
+                break
+            time.sleep(0.5)
     log(f"  Битрикс24: получено {n} сделок, всего в базе {len(deals)}")
 
     stages = {}

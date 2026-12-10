@@ -87,8 +87,8 @@
     "portal_url": "https://b24.rentacars.kz",
     "revenue_field": "Итоговая сумма при бронировании",
     "_revenue_field_comment": "Поле сделки для выручки: название поля как в Битрикс24 или его код (UF_CRM_…, OPPORTUNITY = стандартная «Сумма»).",
-    "category_ids": [1, 2, 3, 5],
-    "_category_names": "1 — Отдел продаж, 2 — Отдел продаж Алматы, 3 — Отдел продаж Шымкент, 5 — Отдел продаж Астана",
+    "category_ids": [1, 2, 3, 5, 13],
+    "_category_names": "1 — Отдел продаж, 2 — Отдел продаж Алматы, 3 — Отдел продаж Шымкент, 5 — Отдел продаж Астана, 13 — RC Tours (номер туров 77052220091)",
     "channel_rules": {
       "meta": {
         "utm_source": ["facebook", "fb", "instagram", "ig", "meta"],
