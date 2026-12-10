@@ -152,6 +152,20 @@ td.name { max-width: 340px; overflow: hidden; text-overflow: ellipsis; }
 
 footer { margin-top: 24px; }
 
+/* heatmap: день недели × час */
+table.heat { width: auto; min-width: 100%; }
+table.heat th, table.heat td { padding: 0; text-align: center; border-bottom: none; }
+table.heat th { font-size: 11px; font-weight: 500; color: var(--muted); padding: 2px 0; position: static; }
+table.heat th.dow { text-align: left; padding-right: 8px; color: var(--text-2); }
+table.heat td { min-width: 26px; height: 24px; border: 2px solid var(--surface); border-radius: 4px; font-size: 10px; font-variant-numeric: tabular-nums; color: var(--text-2); }
+table.heat td.hot { color: #fff; }
+.via { font-size: 11px; padding: 1px 7px; border-radius: 99px; border: 1px solid var(--border); color: var(--text-2); white-space: nowrap; }
+.via.code { border-color: var(--good); color: var(--good); }
+td.wrap { white-space: normal; min-width: 140px; max-width: 260px; }
+#t-journeys th, #t-journeys td { text-align: left; }
+a.deal-link { color: var(--accent); text-decoration: none; }
+a.deal-link:hover { text-decoration: underline; }
+
 /* lock */
 .lock { min-height: 100vh; display: grid; place-items: center; padding: 16px; }
 .lock-card { width: 100%; max-width: 360px; background: var(--surface); border: 1px solid var(--border); border-radius: 14px; padding: 28px; display: flex; flex-direction: column; gap: 12px; }

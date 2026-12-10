@@ -81,6 +81,13 @@
       <span class="label">Воронка</span>
       <select id="pipeline"><option value="all">Все воронки</option></select>
     </div>
+    <div class="filter-group" id="attr-group">
+      <span class="label">Источник сделки</span>
+      <select id="attr" title="По CRM — поле «Источник» в Битрикс24; по сайту — по действию на сайте (GA4), коду заявки, промокоду, ссылке fb.me">
+        <option value="crm">По CRM</option>
+        <option value="site">По сайту (уточнённый)</option>
+      </select>
+    </div>
   </section>
 
   <p id="period-caption" class="caption"></p>
@@ -146,6 +153,63 @@
       <div id="stages" class="bars"></div>
     </div>
   </section>
+
+  <!-- Сайт и путь к сделке -->
+  <div id="site-section">
+    <h2>Сайт и путь к сделке</h2>
+    <p id="site-note" class="caption"></p>
+    <section class="kpis" id="kpi-site"></section>
+
+    <section class="card">
+      <div class="card-head">
+        <h3 id="site-chart-title">События сайта</h3>
+        <div class="controls">
+          <select id="site-event"></select>
+          <div class="seg" id="site-gran">
+            <button data-g="minute">Минуты</button>
+            <button data-g="hour">Часы</button>
+            <button data-g="day">Дни</button>
+            <button data-g="week">Недели</button>
+          </div>
+        </div>
+      </div>
+      <div class="legend" id="site-legend"></div>
+      <div class="chart-wrap"><canvas id="site-chart"></canvas></div>
+      <p class="muted small" id="site-gran-note"></p>
+    </section>
+
+    <section class="card">
+      <div class="card-head"><h3 id="heat-title">По дням недели и часам</h3></div>
+      <div class="table-wrap"><table id="heat" class="heat"></table></div>
+    </section>
+
+    <section class="card">
+      <div class="card-head">
+        <h3>Источники сайта</h3>
+        <div class="seg" id="src-group">
+          <button data-v="sm" class="on">Источник / канал</button>
+          <button data-v="smc">+ кампания</button>
+        </div>
+      </div>
+      <div class="table-wrap"><table id="t-sources" class="sortable"></table></div>
+      <p class="muted small">Сессии и события — из GA4 (сессии по часам хранятся за последние 120 дней). «Сделки» — сделки, созданные в периоде и сопоставленные с этим источником.</p>
+    </section>
+
+    <section class="card">
+      <div class="card-head"><h3>Объявления Meta</h3></div>
+      <div class="table-wrap"><table id="t-meta-ads" class="sortable"></table></div>
+      <p class="muted small">Сделка привязывается к объявлению по utm_content={{ad.id}} на сайте или по коду объявления в сообщении WhatsApp. «Meta без объявления» — сделки, где известно только, что клиент пришёл из Meta (ссылка fb.me, источник fb/ig).</p>
+    </section>
+
+    <section class="card">
+      <div class="card-head">
+        <h3>Путь к сделке</h3>
+        <input type="search" id="journey-search" placeholder="Поиск: источник, кампания, № сделки">
+      </div>
+      <div class="table-wrap"><table id="t-journeys"></table></div>
+      <p class="muted small" id="journey-note"></p>
+    </section>
+  </div>
 
   <!-- По дням -->
   <section class="card">

@@ -941,6 +941,7 @@ def main():
         "deals": deals,
         "stages": stages,
         "categories": categories,
+        "crm_url": CONFIG["bitrix"].get("portal_url", ""),
         "ga_property": ga_property,
         "ga_ev": ga_ev,
         "ga_hr": ga_hr,

@@ -74,6 +74,7 @@
 
   "bitrix": {
     "enabled": true,
+    "portal_url": "https://b24.rentacars.kz",
     "revenue_field": "Итоговая сумма при бронировании",
     "_revenue_field_comment": "Поле сделки для выручки: название поля как в Битрикс24 или его код (UF_CRM_…, OPPORTUNITY = стандартная «Сумма»).",
     "category_ids": [1, 2, 3, 5],

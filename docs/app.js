@@ -82,7 +82,19 @@ const METRICS = {
   rev: { name: 'Выручка', type: 'money', dir: 1 },
   cpw: { name: 'Стоимость продажи', type: 'money', dir: -1 },
   drr: { name: 'ДРР', type: 'pct', dir: -1 },
+  // сайт (GA4) и склейка
+  ss: { name: 'Сессии', type: 'int', dir: 1 },
+  wa: { name: 'Клики WhatsApp', type: 'int', dir: 1 },
+  call: { name: 'Клики по телефону', type: 'int', dir: 1 },
+  form: { name: 'Отправленные формы', type: 'int', dir: 1 },
+  pay: { name: 'Оплаты на сайте', type: 'int', dir: 1 },
+  scr: { name: 'Конверсия сайта', type: 'pct', dir: 1 },
+  dm: { name: 'Сделки с источником', type: 'int', dir: 1 },
+  dmp: { name: 'Доля WhatsApp-сделок с источником', type: 'pct', dir: 1 },
+  dmw: { name: 'Успешные из них', type: 'int', dir: 1 },
+  dmr: { name: 'Выручка с них', type: 'money', dir: 1 },
 };
+const SITE_KPI = ['ss', 'wa', 'call', 'form', 'pay', 'scr', 'dm', 'dmp'];
 const ADS_KPI = ['sp', 'im', 'cl', 'ctr', 'cpc', 'cv', 'cr', 'cpa'];
 const CRM_KPI = ['dl', 'dla', 'l2d', 'cpd', 'dw', 'rev', 'cpw', 'drr'];
 const CH_NAME = { meta: 'Meta Ads', google: 'Google Ads', other: 'Другие источники' };
@@ -96,6 +108,8 @@ const S = {
   cmp: 'prev', cmpFrom: null, cmpTo: null,
   channel: 'all', pipeline: 'all', metric: 'sp', gran: 'day',
   sort: { key: 'sp', dir: -1 }, search: '',
+  attr: 'crm', siteEv: 'wa', siteGran: 'hour', srcGroup: 'sm', jSearch: '',
+  sortSrc: { key: 'ss', dir: -1 }, sortAds: { key: 'sp', dir: -1 },
 };
 let IDX = null;
 let chart = null;
@@ -135,8 +149,38 @@ function buildIndex(data) {
     if (d.dz) push(dz, d.dz, d);
     if (d.dc && (!min || d.dc < min)) min = d.dc;
   }
-  return { ads, dc, dz, min: min || todayStr(), max: max || todayStr() };
+  // GA4: события по минутам и сессии по часам, сгруппированные по дате
+  const gaEv = new Map(), gaHr = new Map();
+  const isoOf = (s) => `${s.slice(0, 4)}-${s.slice(4, 6)}-${s.slice(6, 8)}`;
+  for (const r of data.ga_ev || []) { r.d = isoOf(r.m); r.ch = siteChannel(r.s, r.md); r.g = EVENT_GROUP[r.e] || null; push(gaEv, r.d, r); }
+  for (const r of data.ga_hr || []) { r.d = isoOf(r.h); r.ch = siteChannel(r.s, r.md); push(gaHr, r.d, r); }
+  const adName = new Map();
+  for (const r of data.ads) if (r.aid) adName.set(r.aid, { ad: r.ad, c: r.c, a: r.a });
+  return { ads, dc, dz, gaEv, gaHr, adName, min: min || todayStr(), max: max || todayStr() };
 }
+
+/* ------------------------------------------------------------------ сайт (GA4) */
+const META_SRC = new Set(['fb', 'ig', 'an', 'msg', 'facebook', 'instagram', 'meta', 'm.facebook.com', 'l.facebook.com', 'lm.facebook.com', 'l.instagram.com']);
+function siteChannel(src, med) {
+  const s = (src || '').toLowerCase(), m = (med || '').toLowerCase();
+  if (META_SRC.has(s) && m !== 'organic' && m !== 'referral') return 'meta';
+  if ((s === 'google' || s === 'youtube') && ['cpc', 'ppc', 'paid', 'paidsearch', 'display', 'video'].includes(m)) return 'google';
+  return 'other';
+}
+// группы ключевых событий GA4 (wa_lead дублирует click_wa и нужен только для кода заявки)
+const SITE_GROUPS = {
+  ss: { name: 'Сессии' },
+  wa: { name: 'Клики WhatsApp', ev: ['click_wa'] },
+  call: { name: 'Клики по телефону', ev: ['click_num'] },
+  form: { name: 'Отправленные формы', ev: ['RC Sent Form 2026', 'form_bron', 'form_contacts'] },
+  pay: { name: 'Оплаты на сайте', ev: ['pay_success', 'purchase'] },
+  dm: { name: 'Сделки с источником' },
+};
+const EVENT_GROUP = {};
+for (const [g, v] of Object.entries(SITE_GROUPS)) for (const e of v.ev || []) EVENT_GROUP[e] = g;
+const VIA_NAME = { code: 'код заявки', ad_code: 'код объявления', fb_link: 'ссылка fb.me', time: 'по времени клика', promo: 'промокод сайта' };
+const EV_NAME = { click_wa: 'WhatsApp', wa_lead: 'WhatsApp', click_num: 'Телефон', 'RC Sent Form 2026': 'Форма', form_bron: 'Форма', form_contacts: 'Форма', pay_success: 'Оплата', purchase: 'Оплата', click_instagram: 'Instagram' };
+const isWaDeal = (x) => /WZ/i.test(x.sid || '');
 
 const chMatch = (ch, filter) => filter === 'all' ? true : ch === filter;
 const catOk = (x, pl = S.pipeline) => pl === 'all' || String(x.cat) === pl;
@@ -144,6 +188,8 @@ const adOk = (r, channel = S.channel, pl = S.pipeline) => chMatch(r.s, channel) 
 let PIPELINES = []; // [[id, name]]
 const pipelineName = (id) => (id === '' ? 'Без воронки' : (PIPELINES.find(([k]) => k === String(id)) || [null, `Воронка ${id}`])[1]);
 const adDeal = (ch, filter) => filter === 'all' ? (ch === 'meta' || ch === 'google') : ch === filter;
+/** Канал сделки: по CRM или уточнённый по сайту (если сделка склеена с действием на сайте). */
+const dealCh = (x) => (S.attr === 'site' && x.at ? x.at.ch : x.ch);
 
 /** Все метрики за период по каналу (all | meta | google) и воронке (all | id | '' — без воронки). */
 function metricsFor(from, to, channel = S.channel, pl = S.pipeline) {
@@ -161,11 +207,11 @@ function metricsFor(from, to, channel = S.channel, pl = S.pipeline) {
     if (cr) for (const x of cr) {
       if (!catOk(x, pl)) continue;
       a.dla++;
-      if (adDeal(x.ch, channel)) a.dl++;
+      if (adDeal(dealCh(x), channel)) a.dl++;
     }
     const cz = IDX.dz.get(d);
     if (cz) for (const x of cz) {
-      if (!catOk(x, pl) || !adDeal(x.ch, channel)) continue;
+      if (!catOk(x, pl) || !adDeal(dealCh(x), channel)) continue;
       if (x.st === 'S') { a.dw++; a.rev += x.am || 0; }
       else if (x.st === 'F') a.df++;
     }
@@ -232,8 +278,11 @@ function readHash() {
   if (re.test(h.get('cf') || '') && re.test(h.get('ct') || '')) { S.cmpFrom = h.get('cf'); S.cmpTo = h.get('ct'); }
   if (h.get('ch')) S.channel = h.get('ch');
   S.pipeline = h.get('pl') || 'all';
-  if (h.get('m') && METRICS[h.get('m')]) S.metric = h.get('m');
+  if (h.get('m') && METRICS[h.get('m')] && !SITE_KEYS.has(h.get('m'))) S.metric = h.get('m');
   if (h.get('g')) S.gran = h.get('g');
+  S.attr = h.get('at') === 'site' ? 'site' : 'crm';
+  if (SITE_GROUPS[h.get('se')]) S.siteEv = h.get('se');
+  if (['minute', 'hour', 'day', 'week'].includes(h.get('sg'))) S.siteGran = h.get('sg');
 }
 function writeHash() {
   const h = new URLSearchParams();
@@ -243,6 +292,8 @@ function writeHash() {
   if (S.channel !== 'all') h.set('ch', S.channel);
   if (S.pipeline !== 'all') h.set('pl', S.pipeline);
   h.set('m', S.metric); h.set('g', S.gran);
+  if (S.attr === 'site') h.set('at', 'site');
+  h.set('se', S.siteEv); h.set('sg', S.siteGran);
   if (S.demo) h.set('demo', '1');
   history.replaceState(null, '', '#' + h.toString());
 }
@@ -265,6 +316,7 @@ function render() {
   $('#channel').value = S.channel;
   if (S.pipeline !== 'all' && !PIPELINES.some(([id]) => id === S.pipeline)) S.pipeline = 'all';
   $('#pipeline').value = S.pipeline;
+  $('#attr').value = S.attr;
   $$('#gran button').forEach((b) => b.classList.toggle('on', b.dataset.g === S.gran));
 
   const L = daysBetween(S.from, S.to);
@@ -272,6 +324,7 @@ function render() {
   if (hasCmp) cap += `  ·  сравнение: ${fmtRange(cf, ct)} · ${daysWord(daysBetween(cf, ct))}`;
   if (S.channel !== 'all') cap += `  ·  ${CH_NAME[S.channel]}`;
   if (S.pipeline !== 'all') cap += `  ·  воронка «${pipelineName(S.pipeline)}»`;
+  if (S.attr === 'site') cap += '  ·  источник сделок уточнён по сайту';
   $('#period-caption').textContent = cap;
 
   const cur = metricsFor(S.from, S.to);
@@ -285,6 +338,7 @@ function render() {
   renderPipelines(cf, ct, hasCmp);
   renderDeals(cf, ct, hasCmp);
   renderStages();
+  renderSite(cf, ct, hasCmp);
   renderDays();
 }
 
@@ -456,10 +510,10 @@ function dealStats(from, to) {
   for (const ch of ['meta', 'google', 'other']) out[ch] = { n: 0, p: 0, w: 0, f: 0, rev: 0 };
   if (!from || !to) return out;
   for (const d of eachDay(from, to)) {
-    for (const x of IDX.dc.get(d) || []) { if (!catOk(x)) continue; const o = out[x.ch] || out.other; o.n++; if (x.st === 'P') o.p++; }
+    for (const x of IDX.dc.get(d) || []) { if (!catOk(x)) continue; const o = out[dealCh(x)] || out.other; o.n++; if (x.st === 'P') o.p++; }
     for (const x of IDX.dz.get(d) || []) {
       if (!catOk(x)) continue;
-      const o = out[x.ch] || out.other;
+      const o = out[dealCh(x)] || out.other;
       if (x.st === 'S') { o.w++; o.rev += x.am || 0; } else if (x.st === 'F') o.f++;
     }
   }
@@ -495,7 +549,7 @@ function renderStages() {
   let total = 0;
   for (const d of eachDay(S.from, S.to)) {
     for (const x of IDX.dc.get(d) || []) {
-      if (!catOk(x) || !adDeal(x.ch, S.channel)) continue;
+      if (!catOk(x) || !adDeal(dealCh(x), S.channel)) continue;
       const name = st[x.sg]?.n || x.sg;
       const key = S.pipeline === 'all' ? name : x.sg;
       let g = groups.get(key);
@@ -526,14 +580,14 @@ function pipelineStats(from, to) {
     for (const x of IDX.dc.get(d) || []) {
       const o = get(String(x.cat));
       o.n++;
-      if (x.ch === 'meta') o.meta++; else if (x.ch === 'google') o.google++;
+      { const c = dealCh(x); if (c === 'meta') o.meta++; else if (c === 'google') o.google++; }
       if (x.st === 'P') o.p++;
     }
     for (const x of IDX.dz.get(d) || []) {
       const o = get(String(x.cat));
       if (x.st === 'S') {
         o.w++; o.rev += x.am || 0;
-        if (x.ch === 'meta' || x.ch === 'google') { o.wAd++; o.revAd += x.am || 0; }
+        if (dealCh(x) === 'meta' || dealCh(x) === 'google') { o.wAd++; o.revAd += x.am || 0; }
       } else if (x.st === 'F') o.f++;
     }
   }
@@ -578,6 +632,283 @@ function renderPipelines(cf, ct, hasCmp) {
   finishPl(tot); finishPl(ptot);
   rows.push(`<tr class="total"><td>Итого</td>${cols.map((col) => td(tot, ptot, col)).join('')}</tr>`);
   $('#t-pipelines').innerHTML = head + '<tbody>' + rows.join('') + '</tbody>';
+}
+
+/* ------------------------------------------------------------------ сайт и путь к сделке */
+const SITE_KEYS = new Set([...Object.keys(SITE_GROUPS), 'scr', 'dmp', 'dmw', 'dmr']);
+const ymd = (s) => s.replace(/-/g, '');
+const fmtMinute = (m) => (m && m.length >= 12 ? `${+m.slice(6, 8)} ${MONTHS[+m.slice(4, 6) - 1]} ${m.slice(8, 10)}:${m.slice(10, 12)}` : '—');
+
+function siteMetricsFor(from, to, channel = S.channel, pl = S.pipeline) {
+  const a = { ss: 0, es: 0, wa: 0, call: 0, form: 0, pay: 0, dm: 0, dwa: 0, dmw: 0, dmr: 0, hasHr: false };
+  if (from && to && from <= to) for (const d of eachDay(from, to)) {
+    for (const r of IDX.gaHr.get(d) || []) { a.hasHr = true; if (chMatch(r.ch, channel)) { a.ss += r.ss; a.es += r.es || 0; } }
+    for (const r of IDX.gaEv.get(d) || []) if (r.g && chMatch(r.ch, channel)) a[r.g] += r.n;
+    for (const x of IDX.dc.get(d) || []) {
+      if (!catOk(x, pl)) continue;
+      if (isWaDeal(x)) a.dwa++;
+      if (x.at && chMatch(x.at.ch, channel)) { a.dm++; if (x.st === 'S') { a.dmw++; a.dmr += x.am || 0; } }
+    }
+  }
+  if (!a.hasHr) a.ss = null;
+  a.scr = a.ss ? (a.wa + a.call + a.form) / a.ss : null;
+  a.dmp = channel === 'all' && a.dwa ? a.dm / a.dwa : null;
+  return a;
+}
+
+function renderSiteKpis(cur, prev) {
+  $('#kpi-site').innerHTML = SITE_KPI.filter((k) => k !== 'dmp' || S.channel === 'all').map((k) => {
+    const m = METRICS[k];
+    const cmp = prev ? `<div class="k-cmp">${deltaHtml(cur[k], prev[k], k)}<span>было ${fmt(prev[k], m.type)}</span></div>` : '';
+    const site = SITE_GROUPS[k] ? ` data-site="${k}"` : '';
+    const on = SITE_GROUPS[k] && S.siteEv === k ? 'on' : '';
+    return `<button class="kpi ${on}"${site} title="${SITE_GROUPS[k] ? 'Показать на графике' : ''}"><div class="k-name">${m.name}</div><div class="k-val">${fmt(cur[k], m.type)}</div>${cmp}</button>`;
+  }).join('');
+}
+
+/** Детализация графика: минуты — до 2 дней, часы — до 31 дня; для сессий минут нет. */
+function effectiveSiteGran(days) {
+  let g = S.siteGran;
+  if (g === 'minute' && (days > 2 || S.siteEv === 'ss')) g = 'hour';
+  if (g === 'hour' && days > 31) g = 'day';
+  return g;
+}
+function siteAxis(from, to, gran) {
+  const keys = [];
+  if (gran === 'week') { for (let d = weekStart(from); d <= to; d = addDays(d, 7)) keys.push(ymd(d)); return keys; }
+  for (const d of eachDay(from, to)) {
+    const b = ymd(d);
+    if (gran === 'day') { keys.push(b); continue; }
+    for (let h = 0; h < 24; h++) {
+      const hh = String(h).padStart(2, '0');
+      if (gran === 'hour') keys.push(b + hh);
+      else for (let mi = 0; mi < 60; mi++) keys.push(b + hh + String(mi).padStart(2, '0'));
+    }
+  }
+  return keys;
+}
+function siteKey(m, gran) {
+  if (gran === 'minute') return m.slice(0, 12);
+  if (gran === 'hour') return m.slice(0, 10);
+  if (gran === 'day') return m.slice(0, 8);
+  return ymd(weekStart(`${m.slice(0, 4)}-${m.slice(4, 6)}-${m.slice(6, 8)}`));
+}
+/** Значения выбранного события по корзинам: Map(ключ → число), по одному каналу или всем. */
+function siteSeries(from, to, gran, ev, channel) {
+  const out = new Map();
+  const add = (k, v) => out.set(k, (out.get(k) || 0) + v);
+  for (const d of eachDay(from, to)) {
+    if (ev === 'ss') { for (const r of IDX.gaHr.get(d) || []) if (chMatch(r.ch, channel)) add(siteKey(r.h + '00', gran), r.ss); }
+    else if (ev === 'dm') { for (const x of IDX.dc.get(d) || []) if (x.at && catOk(x) && chMatch(x.at.ch, channel) && x.tm) add(siteKey(x.tm, gran), 1); }
+    else for (const r of IDX.gaEv.get(d) || []) if (r.g === ev && chMatch(r.ch, channel)) add(siteKey(r.m, gran), r.n);
+  }
+  return out;
+}
+function siteLabel(k, gran) {
+  const d = `${k.slice(0, 4)}-${k.slice(4, 6)}-${k.slice(6, 8)}`;
+  if (gran === 'minute') return fmtMinute(k);
+  if (gran === 'hour') return `${fmtDate(d, false)} ${k.slice(8, 10)}:00`;
+  if (gran === 'week') return `нед. с ${fmtDate(d, false)}`;
+  return fmtDate(d, false);
+}
+
+let siteChart = null;
+function renderSiteChart(cf, ct, hasCmp) {
+  const ev = S.siteEv, days = daysBetween(S.from, S.to);
+  const gran = effectiveSiteGran(days);
+  $$('#site-gran button').forEach((b) => b.classList.toggle('on', b.dataset.g === gran));
+  $('#site-event').value = ev;
+  $('#site-chart-title').textContent = `Динамика: ${SITE_GROUPS[ev].name}`;
+  $('#site-gran-note').textContent = gran !== S.siteGran
+    ? `Детализация «${{ minute: 'минуты', hour: 'часы' }[S.siteGran] || S.siteGran}» доступна для периода до ${S.siteGran === 'minute' ? '2 дней' : '31 дня'}${S.siteGran === 'minute' && ev === 'ss' ? ' (сессии — только по часам)' : ''}.` : '';
+  const keys = siteAxis(S.from, S.to, gran);
+  const datasets = [], legend = [];
+  const line = (label, color, data, dash) => ({ label, data, borderColor: color, backgroundColor: color, borderWidth: gran === 'minute' ? 1.5 : 2,
+    borderDash: dash ? [5, 4] : [], pointRadius: keys.length === 1 ? 4 : 0, pointHoverRadius: 4, pointHitRadius: 8, tension: gran === 'minute' ? 0 : 0.25, spanGaps: true });
+  if (!hasCmp && S.channel === 'all') {
+    for (const ch of ['meta', 'google', 'other']) {
+      const ser = siteSeries(S.from, S.to, gran, ev, ch), col = css(CH_COLOR[ch]);
+      datasets.push(line(CH_NAME[ch], col, keys.map((k) => ser.get(k) || 0)));
+      legend.push(`<span><i style="border-color:${col}"></i>${CH_NAME[ch]}</span>`);
+    }
+  } else {
+    const col = css('--accent'), ser = siteSeries(S.from, S.to, gran, ev, S.channel);
+    datasets.push(line(fmtRange(S.from, S.to), col, keys.map((k) => ser.get(k) || 0)));
+    legend.push(`<span><i style="border-color:${col}"></i>${fmtRange(S.from, S.to)}</span>`);
+    if (hasCmp) {
+      const pk = siteAxis(cf, ct, gran), ps = siteSeries(cf, ct, gran, ev, S.channel), cc = css('--s-compare');
+      datasets.push(line(`Сравнение: ${fmtRange(cf, ct)}`, cc, keys.map((_, i) => (pk[i] ? ps.get(pk[i]) || 0 : null)), true));
+      legend.push(`<span><i class="dash" style="border-color:${cc}"></i>${fmtRange(cf, ct)} (сравнение)</span>`);
+    }
+  }
+  $('#site-legend').innerHTML = legend.join('');
+  const grid = css('--grid'), muted = css('--muted'), text = css('--text'), surface = css('--surface'), border = css('--axis');
+  if (siteChart) siteChart.destroy();
+  if (gran === 'minute') for (const ds of datasets) { ds.borderWidth = 0; ds.barPercentage = 1; ds.categoryPercentage = 1; }
+  siteChart = new Chart($('#site-chart'), {
+    type: gran === 'minute' ? 'bar' : 'line',
+    data: { labels: keys.map((k) => siteLabel(k, gran)), datasets },
+    options: {
+      responsive: true, maintainAspectRatio: false, animation: false,
+      interaction: { mode: 'index', intersect: false },
+      plugins: {
+        legend: { display: false },
+        tooltip: { backgroundColor: surface, titleColor: text, bodyColor: text, borderColor: border, borderWidth: 1, padding: 10, boxPadding: 4, usePointStyle: true,
+          callbacks: { label: (it) => ` ${it.dataset.label.split(':')[0]}: ${fmt(it.raw, 'int')}` } },
+      },
+      scales: {
+        x: { grid: { display: false }, border: { color: border }, ticks: { color: muted, maxRotation: 0, autoSkipPadding: 16 } },
+        y: { beginAtZero: true, grid: { color: grid }, border: { display: false }, ticks: { color: muted, maxTicksLimit: 6, precision: 0 } },
+      },
+    },
+  });
+}
+
+function renderHeatmap() {
+  const ev = S.siteEv;
+  $('#heat-title').textContent = `${SITE_GROUPS[ev].name}: по дням недели и часам`;
+  const grid = Array.from({ length: 7 }, () => new Array(24).fill(0));
+  const put = (m, v) => {
+    const wd = (new Date(Date.UTC(+m.slice(0, 4), +m.slice(4, 6) - 1, +m.slice(6, 8))).getUTCDay() + 6) % 7;
+    grid[wd][+m.slice(8, 10)] += v;
+  };
+  for (const d of eachDay(S.from, S.to)) {
+    if (ev === 'ss') { for (const r of IDX.gaHr.get(d) || []) if (chMatch(r.ch, S.channel)) put(r.h, r.ss); }
+    else if (ev === 'dm') { for (const x of IDX.dc.get(d) || []) if (x.at && x.tm && catOk(x) && chMatch(x.at.ch, S.channel)) put(x.tm, 1); }
+    else for (const r of IDX.gaEv.get(d) || []) if (r.g === ev && chMatch(r.ch, S.channel)) put(r.m, r.n);
+  }
+  const max = Math.max(0, ...grid.flat());
+  const dows = ['Пн', 'Вт', 'Ср', 'Чт', 'Пт', 'Сб', 'Вс'];
+  const head = `<thead><tr><th></th>${Array.from({ length: 24 }, (_, h) => `<th>${h}</th>`).join('')}</tr></thead>`;
+  const body = grid.map((row, i) => `<tr><th class="dow">${dows[i]}</th>${row.map((v, h) => {
+    const p = max ? Math.round(6 + 94 * (v / max)) : 0;
+    const bg = v ? `background:color-mix(in srgb, var(--accent) ${p}%, transparent)` : '';
+    return `<td class="${p > 55 ? 'hot' : ''}" style="${bg}" title="${dows[i]}, ${h}:00–${h}:59 — ${fmt(v)}">${v ? fmt(v) : ''}</td>`;
+  }).join('')}</tr>`).join('');
+  $('#heat').innerHTML = max ? head + `<tbody>${body}</tbody>` : '<tbody><tr><td class="muted" style="text-align:left;padding:8px">Нет данных за период</td></tr></tbody>';
+}
+
+function sourceStats(from, to) {
+  const m = new Map();
+  if (!from || !to) return m;
+  const key = (s, md, c) => (S.srcGroup === 'smc' ? `${s || '(direct)'} / ${md || '(none)'} / ${c || '(not set)'}` : `${s || '(direct)'} / ${md || '(none)'}`);
+  const get = (s, md, c) => {
+    const k = key(s, md, c);
+    let o = m.get(k);
+    if (!o) m.set(k, o = { k, ch: siteChannel(s, md), ss: 0, wa: 0, call: 0, form: 0, pay: 0, dm: 0, dmw: 0, dmr: 0 });
+    return o;
+  };
+  for (const d of eachDay(from, to)) {
+    for (const r of IDX.gaHr.get(d) || []) if (chMatch(r.ch, S.channel)) get(r.s, r.md, r.c).ss += r.ss;
+    for (const r of IDX.gaEv.get(d) || []) if (r.g && chMatch(r.ch, S.channel)) get(r.s, r.md, r.c)[r.g] += r.n;
+    for (const x of IDX.dc.get(d) || []) {
+      if (!x.at || !catOk(x) || !chMatch(x.at.ch, S.channel)) continue;
+      const o = get(x.at.src, x.at.med, x.at.camp);
+      o.dm++; if (x.st === 'S') { o.dmw++; o.dmr += x.am || 0; }
+    }
+  }
+  for (const o of m.values()) o.scr = o.ss ? (o.wa + o.call + o.form) / o.ss : null;
+  return m;
+}
+function sortedRows(list, st, textKey) {
+  const { key, dir } = st;
+  return list.sort((a, b) => {
+    if (key === textKey) return String(a[key]).localeCompare(String(b[key]), 'ru') * dir;
+    const va = ok(a[key]) ? a[key] : -Infinity, vb = ok(b[key]) ? b[key] : -Infinity;
+    return (va - vb) * dir;
+  });
+}
+function thSort(st, k, n) { return `<th data-sort="${k}" class="${st.key === k ? 'sorted' + (st.dir > 0 ? ' asc' : '') : ''}">${n}</th>`; }
+
+function renderSources(cf, ct, hasCmp) {
+  $$('#src-group button').forEach((b) => b.classList.toggle('on', b.dataset.v === S.srcGroup));
+  const cur = sourceStats(S.from, S.to), prev = hasCmp ? sourceStats(cf, ct) : new Map();
+  const cols = [['ss', 'Сессии', 'int'], ['wa', 'WhatsApp', 'int'], ['call', 'Телефон', 'int'], ['form', 'Формы', 'int'], ['pay', 'Оплаты', 'int'],
+    ['scr', 'Конверсия сайта', 'pct'], ['dm', 'Сделки', 'int'], ['dmw', 'Успешные', 'int'], ['dmr', 'Выручка', 'money']];
+  const head = `<thead><tr>${thSort(S.sortSrc, 'k', 'Источник / канал' + (S.srcGroup === 'smc' ? ' / кампания' : ''))}${cols.map(([k, n]) => thSort(S.sortSrc, k, n)).join('')}</tr></thead>`;
+  const rows = sortedRows([...cur.values()], S.sortSrc, 'k').slice(0, 60).map((o) => {
+    const p = prev.get(o.k) || {};
+    return `<tr><td class="name" title="${esc(o.k)}">${dot(o.ch)}${esc(o.k)}</td>${cols.map(([k, , t]) =>
+      `<td>${fmt(o[k], t)}${hasCmp && ['ss', 'wa', 'dm'].includes(k) ? `<span class="sub">${deltaHtml(o[k], p[k], k)}</span>` : ''}</td>`).join('')}</tr>`;
+  }).join('') || `<tr><td colspan="${cols.length + 1}" class="muted">Нет данных за период</td></tr>`;
+  $('#t-sources').innerHTML = head + '<tbody>' + rows + '</tbody>';
+}
+
+function metaAdStats(from, to) {
+  const m = new Map();
+  if (!from || !to || (S.channel !== 'all' && S.channel !== 'meta')) return m;
+  const get = (aid, meta) => {
+    let o = m.get(aid);
+    if (!o) m.set(aid, o = { aid, ad: meta?.ad || (aid === '_none' ? 'Meta без объявления' : `Объявление ${aid}`), c: meta?.c || '', a: meta?.a || '', sp: 0, im: 0, cl: 0, cv: 0, dm: 0, dmw: 0, dmr: 0 });
+    return o;
+  };
+  for (const d of eachDay(from, to)) {
+    for (const r of IDX.ads.get(d) || []) {
+      if (r.s !== 'meta' || !r.aid || !adOk(r, 'meta')) continue;
+      const o = get(r.aid, r);
+      o.sp += r.sp; o.im += r.im; o.cl += r.cl; o.cv += r.cv;
+    }
+    for (const x of IDX.dc.get(d) || []) {
+      if (!x.at || x.at.ch !== 'meta' || !catOk(x)) continue;
+      const aid = x.at.ad && IDX.adName.has(x.at.ad) ? x.at.ad : '_none';
+      const o = get(aid, IDX.adName.get(aid));
+      o.dm++; if (x.st === 'S') { o.dmw++; o.dmr += x.am || 0; }
+    }
+  }
+  for (const o of m.values()) { o.cpa = o.cv ? o.sp / o.cv : null; o.cpd = o.dm ? o.sp / o.dm : null; o.cpw = o.dmw ? o.sp / o.dmw : null; }
+  return m;
+}
+function renderMetaAds() {
+  const cols = [['sp', 'Расход', 'money'], ['im', 'Показы', 'int'], ['cl', 'Клики', 'int'], ['cv', 'Конверсии', 'dec'], ['cpa', 'Стоимость конверсии', 'money'],
+    ['dm', 'Сделки', 'int'], ['cpd', 'Стоимость сделки', 'money'], ['dmw', 'Успешные', 'int'], ['dmr', 'Выручка', 'money']];
+  const list = sortedRows([...metaAdStats(S.from, S.to).values()], S.sortAds, 'ad');
+  const head = `<thead><tr>${thSort(S.sortAds, 'ad', 'Объявление')}${cols.map(([k, n]) => thSort(S.sortAds, k, n)).join('')}</tr></thead>`;
+  const rows = list.map((o) => `<tr><td class="name" title="${esc(o.c + ' / ' + o.a)}">${esc(o.ad)}${o.c ? `<span class="sub muted">${esc(o.c)}${o.a ? ' · ' + esc(o.a) : ''}</span>` : ''}</td>${cols.map(([k, , t]) => `<td>${fmt(o[k], t)}</td>`).join('')}</tr>`).join('')
+    || `<tr><td colspan="${cols.length + 1}" class="muted">${S.channel === 'google' ? 'Выбран канал Google Ads' : 'Нет данных по объявлениям Meta за период'}</td></tr>`;
+  $('#t-meta-ads').innerHTML = head + '<tbody>' + rows + '</tbody>';
+}
+
+function renderJourneys() {
+  const q = S.jSearch.trim().toLowerCase();
+  const st = S.data.stages || {};
+  const crm = S.data.crm_url || '';
+  const list = [];
+  for (const d of eachDay(S.from, S.to)) for (const x of IDX.dc.get(d) || []) {
+    if (!x.at || !catOk(x) || !chMatch(x.at.ch, S.channel)) continue;
+    const ad = IDX.adName.get(x.at.ad)?.ad || x.at.adn || x.at.ad || '';
+    const row = { x, ad };
+    if (q && ![x.id, x.at.src, x.at.med, x.at.camp, ad, x.at.lp].join(' ').toLowerCase().includes(q)) continue;
+    list.push(row);
+  }
+  list.sort((a, b) => String(b.x.tm || '').localeCompare(String(a.x.tm || '')));
+  const total = list.length;
+  const head = '<thead><tr><th>Действие на сайте</th><th>Событие</th><th>Источник / канал</th><th>Кампания</th><th>Объявление</th><th>Страница входа</th><th>Сделка</th><th>Создана</th><th>Воронка</th><th>Стадия</th><th>Сумма</th><th>Как найдено</th></tr></thead>';
+  const rows = list.slice(0, 150).map(({ x, ad }) => {
+    const at = x.at;
+    const link = crm ? `<a class="deal-link" href="${esc(crm)}/crm/deal/details/${x.id}/" target="_blank" rel="noopener">№${x.id}</a>` : `№${x.id}`;
+    return `<tr><td>${at.via === 'code' || at.via === 'time' ? fmtMinute(at.t) : '—'}</td><td>${esc(EV_NAME[at.ev] || (at.med === 'ctwa' ? 'WhatsApp из рекламы' : 'WhatsApp'))}</td>
+      <td>${dot(at.ch)}${esc((at.src || '—') + ' / ' + (at.med || '—'))}</td><td class="wrap">${esc(at.camp || '—')}</td><td class="wrap">${esc(ad || '—')}</td>
+      <td class="wrap">${esc(at.lp || '—')}</td><td>${link}</td><td>${fmtMinute(x.tm)}</td><td>${esc(pipelineName(x.cat))}</td>
+      <td>${esc(st[x.sg]?.n || x.sg || '')}</td><td>${x.st === 'S' ? fmt(x.am, 'money') : '—'}</td><td><span class="via ${at.via === 'code' ? 'code' : ''}">${VIA_NAME[at.via] || at.via}</span></td></tr>`;
+  }).join('') || '<tr><td colspan="12" class="muted">Нет сопоставленных сделок за период</td></tr>';
+  $('#t-journeys').innerHTML = head + '<tbody>' + rows + '</tbody>';
+  $('#journey-note').textContent = total > 150 ? `Показаны 150 последних из ${fmt(total)}. Уточните период или поиск.` : '';
+}
+
+function renderSite(cf, ct, hasCmp) {
+  const hasGa = (S.data.ga_ev || []).length || (S.data.ga_hr || []).length;
+  const hasAt = S.data.deals.some((d) => d.at);
+  $('#site-section').hidden = !hasGa && !hasAt;
+  if ($('#site-section').hidden) return;
+  const cur = siteMetricsFor(S.from, S.to), prev = hasCmp ? siteMetricsFor(cf, ct) : null;
+  $('#site-note').textContent = (hasGa ? 'Сессии и события — GA4 «RentaCars new». ' : 'Данные GA4 ещё не загружены — показаны только сделки, сопоставленные по коду, промокоду и ссылке fb.me. ')
+    + (S.pipeline !== 'all' ? 'Фильтр воронки применяется к сделкам; события сайта показаны по всем воронкам.' : '');
+  renderSiteKpis(cur, prev);
+  renderSiteChart(cf, ct, hasCmp);
+  renderHeatmap();
+  renderSources(cf, ct, hasCmp);
+  renderMetaAds();
+  renderJourneys();
 }
 
 function daysRows() {
@@ -653,7 +984,8 @@ function start(data, demo = false) {
   const errs = data.errors || [];
   $('#errors').hidden = !errs.length;
   $('#errors').textContent = errs.length ? 'При последнем обновлении были ошибки: ' + errs.join('; ') : '';
-  $('#chart-metric').innerHTML = Object.entries(METRICS).map(([k, m]) => `<option value="${k}">${m.name}</option>`).join('');
+  $('#chart-metric').innerHTML = Object.entries(METRICS).filter(([k]) => !SITE_KEYS.has(k)).map(([k, m]) => `<option value="${k}">${m.name}</option>`).join('');
+  $('#site-event').innerHTML = Object.entries(SITE_GROUPS).map(([k, g]) => `<option value="${k}">${g.name}</option>`).join('');
   // воронки: из справочника + все, что встречаются в сделках
   const cats = { ...(data.categories || {}) };
   for (const d of data.deals) if (d.cat !== undefined && !(String(d.cat) in cats)) cats[String(d.cat)] = `Воронка ${d.cat}`;
@@ -721,9 +1053,22 @@ function bindUi() {
   $('#pipeline').addEventListener('change', (e) => { S.pipeline = e.target.value; render(); });
   $('#chart-metric').addEventListener('change', (e) => { S.metric = e.target.value; render(); });
   $('#gran').addEventListener('click', (e) => { const g = e.target.closest('button')?.dataset.g; if (g) { S.gran = g; render(); } });
+  $('#attr').addEventListener('change', (e) => { S.attr = e.target.value; render(); });
+  $('#site-event').addEventListener('change', (e) => { S.siteEv = e.target.value; render(); });
+  $('#site-gran').addEventListener('click', (e) => { const g = e.target.closest('button')?.dataset.g; if (g) { S.siteGran = g; render(); } });
+  $('#src-group').addEventListener('click', (e) => { const v = e.target.closest('button')?.dataset.v; if (v) { S.srcGroup = v; render(); } });
+  $('#journey-search').addEventListener('input', (e) => { S.jSearch = e.target.value; if (S.data) renderJourneys(); });
   document.addEventListener('click', (e) => {
-    const k = e.target.closest('.kpi')?.dataset.k;
-    if (k) { S.metric = k; render(); $('#chart').scrollIntoView({ behavior: 'smooth', block: 'center' }); }
+    const kpi = e.target.closest('.kpi');
+    if (kpi?.dataset.site) {
+      S.siteEv = kpi.dataset.site; render(); $('#site-chart').scrollIntoView({ behavior: 'smooth', block: 'center' });
+    } else if (kpi?.dataset.k) {
+      S.metric = kpi.dataset.k; render(); $('#chart').scrollIntoView({ behavior: 'smooth', block: 'center' });
+    }
+    for (const [sel, st] of [['#t-sources', 'sortSrc'], ['#t-meta-ads', 'sortAds']]) {
+      const h = e.target.closest(`${sel} th[data-sort]`);
+      if (h) { const key = h.dataset.sort; S[st] = S[st].key === key ? { key, dir: -S[st].dir } : { key, dir: key === 'k' || key === 'ad' ? 1 : -1 }; render(); }
+    }
     const pl = e.target.closest('#t-pipelines tr[data-pl]')?.dataset.pl;
     if (pl) { S.pipeline = S.pipeline === pl ? 'all' : pl; render(); }
     const th = e.target.closest('#t-campaigns th[data-sort]');
@@ -757,8 +1102,12 @@ function demoData() {
     const doy = (toMs(d) - toMs(d.slice(0, 4) + '-01-01')) / DAY;
     const season = 1 + 0.35 * Math.sin(((doy - 80) / 365) * 2 * Math.PI) + (wd === 5 || wd === 6 ? 0.12 : 0);
     const growth = 0.8 + 0.4 * ((toMs(d) - toMs(start)) / (toMs(end) - toMs(start) + 1));
+    const recent = (toMs(end) - toMs(d)) / DAY <= 60;
+    const minuteOf = () => ymd(d) + String(9 + Math.floor(rnd() * 14)).padStart(2, '0') + String(Math.floor(rnd() * 60)).padStart(2, '0');
+    const back = (m, k) => { const t = new Date(Date.UTC(+m.slice(0, 4), +m.slice(4, 6) - 1, +m.slice(6, 8), +m.slice(8, 10), +m.slice(10, 12) - k)); return t.toISOString().replace(/\D/g, '').slice(0, 12); };
     for (const s of ['meta', 'google']) {
-      for (const [c, spend, ctr, cr, cpc, adset] of camps[s]) {
+      for (const [idx, [c, spend, ctr, cr, cpc, adset]] of camps[s].entries()) {
+        const aid = s === 'meta' ? `D${idx + 1}` : null;
         const sp = spend * season * growth * (0.7 + rnd() * 0.6);
         const cl = Math.max(0, Math.round(sp / (cpc * (0.8 + rnd() * 0.4))));
         const im = Math.round(cl / (ctr * (0.85 + rnd() * 0.3)));
@@ -766,6 +1115,7 @@ function demoData() {
         for (let i = 0; i < cl; i++) if (rnd() < cr) cv++;
         const row = { d, s, c, sp: Math.round(sp * 100) / 100, im, cl, cv };
         if (adset) row.a = adset;
+        if (aid) { row.aid = aid; row.ad = /Локалы/.test(c) ? 'от 13 300' : 'Видео'; }
         if (s === 'meta') {
           const lead = c === 'Локалы' ? 0 : Math.round(cv * 0.95);
           row.x = {}; if (lead) row.x['Лиды'] = lead; if (cv - lead) row.x['Переписки'] = cv - lead;
@@ -785,7 +1135,22 @@ function demoData() {
           }
           const nm = c + ' ' + (adset || '');
           const cat = /shymkent/i.test(nm) ? 3 : /astana|астана/i.test(nm) ? 5 : 2;
-          deals.push({ id: id++, dc: d, dz, st, sg, am: st === 'S' ? Math.round(180 + rnd() * 900) : 0, ch: s, cat });
+          const tm = minuteOf();
+          const deal = { id: id++, dc: d, dz, st, sg, am: st === 'S' ? Math.round(180 + rnd() * 900) : 0, ch: s, cat, tm, sid: 'WZdemo' };
+          // как сделка нашлась на сайте (только за последние 60 дней — как в реальной загрузке)
+          const r2 = rnd();
+          if (recent && s === 'google') {
+            if (r2 < 0.45) deal.at = { via: 'promo', src: 'google', med: 'cpc', camp: '', ch: 'google', t: tm };
+            else if (r2 < 0.8) deal.at = { via: r2 < 0.65 ? 'code' : 'time', src: 'google', med: 'cpc', camp: c, ev: 'click_wa', lp: rnd() < 0.5 ? '/' : '/cars/', ch: 'google', t: back(tm, 1 + Math.floor(rnd() * 3)) };
+          } else if (recent && s === 'meta') {
+            if (/Локалы/.test(c)) {
+              if (r2 < 0.35) deal.at = { via: 'fb_link', src: 'fb', med: 'ctwa', camp: '', ch: 'meta', t: tm };
+              else if (r2 < 0.65) deal.at = { via: 'ad_code', src: 'fb', med: 'ctwa', camp: c, ad: aid, ch: 'meta', t: tm };
+            } else if (r2 < 0.55) {
+              deal.at = { via: 'code', src: rnd() < 0.6 ? 'fb' : 'ig', med: 'paid', camp: c, ad: aid, ev: 'click_wa', lp: '/winter/', ch: 'meta', t: back(tm, 1 + Math.floor(rnd() * 4)) };
+            }
+          }
+          deals.push(deal);
         }
       }
     }
@@ -794,12 +1159,44 @@ function demoData() {
     for (let i = 0; i < other; i++) {
       const st = rnd() < 0.45 ? 'S' : 'F';
       const dz = addDays(d, Math.floor(rnd() * 4));
-      deals.push({ id: id++, dc: d, dz: dz > end ? null : dz, st: dz > end ? 'P' : st, sg: dz > end ? 'NEW' : st === 'S' ? 'WON' : 'LOSE', am: st === 'S' && dz <= end ? Math.round(200 + rnd() * 800) : 0, ch: 'other', cat: rnd() < 0.7 ? 2 : rnd() < 0.5 ? 3 : 5 });
+      const tm = minuteOf();
+      const deal = { id: id++, dc: d, dz: dz > end ? null : dz, st: dz > end ? 'P' : st, sg: dz > end ? 'NEW' : st === 'S' ? 'WON' : 'LOSE', am: st === 'S' && dz <= end ? Math.round(200 + rnd() * 800) : 0, ch: 'other', cat: rnd() < 0.7 ? 2 : rnd() < 0.5 ? 3 : 5, tm, sid: rnd() < 0.7 ? 'WZdemo' : 'CALL' };
+      // в CRM такие сделки «Другие», а по сайту часть из них — реклама Google или Meta
+      const r3 = rnd();
+      if (recent && r3 < 0.15) deal.at = { via: 'promo', src: 'google', med: 'cpc', camp: '', ch: 'google', t: tm };
+      else if (recent && r3 < 0.25) deal.at = { via: 'fb_link', src: 'fb', med: 'ctwa', camp: '', ch: 'meta', t: tm };
+      else if (recent && r3 < 0.4) {
+        const org = rnd() < 0.6;
+        deal.at = { via: 'time', src: org ? 'google' : '(direct)', med: org ? 'organic' : '(none)', camp: '(not set)', ev: 'click_wa', lp: '/', ch: 'other', t: back(tm, 2) };
+      }
+      deals.push(deal);
     }
   }
+  // GA4: сессии по часам (120 дней) и ключевые события по минутам
+  const ga_hr = [], ga_ev = [];
+  const traffic = [['google', 'cpc', 'almaty_google_search_keywords_1', 7], ['fb', 'paid', 'Горнолыжка', 6], ['ig', 'paid', 'Высокоранговая Индия', 3],
+    ['google', 'organic', '(organic)', 3], ['(direct)', '(none)', '(direct)', 2.5], ['chatgpt.com', 'ai-assistant', '(referral)', 0.3]];
+  const curve = [0.2, 0.1, 0.05, 0.05, 0.05, 0.1, 0.3, 0.6, 0.9, 1.1, 1.3, 1.4, 1.4, 1.3, 1.3, 1.3, 1.3, 1.4, 1.5, 1.6, 1.6, 1.4, 1, 0.5];
+  const evRates = [['click_wa', 0.05], ['click_num', 0.012], ['RC Sent Form 2026', 0.006], ['pay_success', 0.002]];
+  for (const d of eachDay(addDays(end, -119), end)) {
+    const wkend = [0, 6].includes(new Date(toMs(d)).getUTCDay()) ? 1.15 : 1;
+    for (let h = 0; h < 24; h++) {
+      const hh = ymd(d) + String(h).padStart(2, '0');
+      for (const [s, md, c, base] of traffic) {
+        const ss = Math.round(base * curve[h] * wkend * (0.6 + rnd() * 0.8));
+        if (!ss) continue;
+        ga_hr.push({ h: hh, s, md, c, ss, es: Math.round(ss * 0.6) });
+        for (const [e, rate] of evRates) {
+          let n = 0; for (let i = 0; i < ss; i++) if (rnd() < rate) n++;
+          for (let i = 0; i < n; i++) ga_ev.push({ m: hh + String(Math.floor(rnd() * 60)).padStart(2, '0'), e, s, md, c, n: 1, lp: rnd() < 0.5 ? '/' : '/cars/' });
+        }
+      }
+    }
+  }
+  ga_ev.sort((a, b) => a.m.localeCompare(b.m));
   return {
     version: 1, project: 'Rentacars', base_currency: 'USD', generated_at: new Date().toISOString(),
-    sources: { meta: true, google: true }, errors: [], ads, deals, stages,
+    sources: { meta: true, google: true }, errors: [], ads, deals, stages, ga_hr, ga_ev, crm_url: '',
     categories: { 2: 'Отдел продаж Алматы', 3: 'Отдел продаж Шымкент', 5: 'Отдел продаж Астана' },
     pipeline_rules: {
       rules: [
