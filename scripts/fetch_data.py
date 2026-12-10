@@ -351,6 +351,86 @@ def fetch_meta_api(cfg: dict, d_from: dt.date, d_to: dt.date, rates: Rates) -> l
 
 
 # --------------------------------------------------------------------------- #
+# Реклама: Google Ads API напрямую (сервисный аккаунт)
+# --------------------------------------------------------------------------- #
+
+def google_access_token() -> str:
+    from google.auth.transport.requests import Request
+    from google.oauth2 import service_account
+    try:
+        info = json.loads(env("GOOGLE_ADS_SA_KEY"))
+    except ValueError:
+        raise RuntimeError("GOOGLE_ADS_SA_KEY — не JSON-ключ сервисного аккаунта") from None
+    creds = service_account.Credentials.from_service_account_info(
+        info, scopes=["https://www.googleapis.com/auth/adwords"])
+    try:
+        creds.refresh(Request())
+    except Exception as e:
+        raise RuntimeError(f"не удалось получить токен сервисного аккаунта ({type(e).__name__})") from None
+    return creds.token
+
+
+def fetch_google_api(cfg: dict, d_from: dt.date, d_to: dt.date, rates: Rates) -> list:
+    """Дневная статистика кампаний из Google Ads API (GoogleAdsService.searchStream)."""
+    ver = cfg.get("api_version", "v26")
+    cid = str(cfg["account_id"]).replace("-", "")
+    url = f"https://googleads.googleapis.com/{ver}/customers/{cid}/googleAds:searchStream"
+    headers = {"Authorization": f"Bearer {google_access_token()}", "Content-Type": "application/json"}
+    if cfg.get("login_customer_id"):
+        headers["login-customer-id"] = str(cfg["login_customer_id"]).replace("-", "")
+    if env("GOOGLE_ADS_DEVELOPER_TOKEN"):
+        headers["developer-token"] = env("GOOGLE_ADS_DEVELOPER_TOKEN")
+    label = next(iter((cfg.get("conversion_fields") or {"conversions": "Конверсии"}).values()))
+
+    out = []
+    start = d_from
+    while start <= d_to:
+        end = min(start + dt.timedelta(days=89), d_to)
+        log(f"  google (API): {start} … {end}")
+        query = ("SELECT segments.date, campaign.name, customer.currency_code, metrics.cost_micros, "
+                 "metrics.impressions, metrics.clicks, metrics.conversions FROM campaign "
+                 f"WHERE segments.date BETWEEN '{start.isoformat()}' AND '{end.isoformat()}'")
+        for attempt in range(5):
+            r = session.post(url, headers=headers, json={"query": query}, timeout=300)
+            if r.status_code in (429, 500, 503) and attempt < 4:
+                time.sleep(15 * (attempt + 1))
+                continue
+            break
+        try:
+            j = r.json()
+        except ValueError:
+            j = None
+        if r.status_code != 200:
+            err = (j[0] if isinstance(j, list) and j else j or {}).get("error", {}) if j else {}
+            details = []
+            for d in err.get("details", []) or []:
+                for e in d.get("errors", []) or []:
+                    code = ", ".join(f"{k}={v}" for k, v in (e.get("errorCode") or {}).items())
+                    details.append(f"{code}: {e.get('message', '')}".strip(": "))
+            raise RuntimeError(f"Google Ads API: HTTP {r.status_code} {err.get('status', '')} "
+                               f"{'; '.join(details) or err.get('message', '')}".strip())
+        for batch in j or []:
+            for res in batch.get("results", []):
+                date = res["segments"]["date"]
+                cur = (res.get("customer") or {}).get("currencyCode") or CONFIG["base_currency"]
+                m = res.get("metrics") or {}
+                cv = round(num(m.get("conversions")), 2)
+                row = {
+                    "d": date, "s": "google", "c": (res.get("campaign") or {}).get("name") or "(без названия)",
+                    "sp": round(rates.to_base(num(m.get("costMicros")) / 1e6, date, cur), 4),
+                    "im": int(num(m.get("impressions"))),
+                    "cl": int(num(m.get("clicks"))),
+                    "cv": cv,
+                }
+                if cv:
+                    row["x"] = {label: cv}
+                if row["sp"] or row["im"] or row["cl"] or row["cv"]:
+                    out.append(row)
+        start = end + dt.timedelta(days=1)
+    return out
+
+
+# --------------------------------------------------------------------------- #
 # Битрикс24
 # --------------------------------------------------------------------------- #
 
@@ -544,31 +624,48 @@ def main():
 
     prev_via = prev.get("ads_via", {})
     ads_via = dict(prev_via)
+    via_names = {"meta_api": "Meta Marketing API", "google_ads_api": "Google Ads API", "windsor": "Windsor.ai"}
+    days = int(env("ADS_DAYS") or CONFIG.get("ads_refresh_days", 30))
     for source in ("meta", "google"):
         cfg = CONFIG.get(source, {})
         if not cfg.get("enabled") or not cfg.get("account_id"):
             continue
-        # откуда берём данные: напрямую из Meta Marketing API или через Windsor.ai
+        # откуда берём данные: напрямую из API площадки, а если его нет или он упал — через Windsor.ai
+        candidates = []
         if source == "meta" and cfg.get("source") == "meta_api" and env("META_ACCESS_TOKEN"):
-            via = "meta_api"
-        elif env("WINDSOR_API_KEY"):
-            via = "windsor"
-        else:
-            log(f"{source}: нет ключа API ({'META_ACCESS_TOKEN / ' if source == 'meta' else ''}WINDSOR_API_KEY) — пропускаю")
+            candidates.append("meta_api")
+        if source == "google" and cfg.get("source") == "google_ads_api" and env("GOOGLE_ADS_SA_KEY"):
+            candidates.append("google_ads_api")
+        if env("WINDSOR_API_KEY"):
+            candidates.append("windsor")
+        if not candidates:
+            log(f"{source}: нет ключей API — пропускаю")
             continue
-        # для Meta нужны группы объявлений; при смене источника данных перезагружаем всю историю
-        have = any(a["s"] == source and (source != "meta" or "a" in a) for a in ads) \
-            and prev_via.get(source, "windsor") == via
-        days = int(env("ADS_DAYS") or CONFIG.get("ads_refresh_days", 30))
-        d_from = start_date if (full or not have) else max(start_date, today - dt.timedelta(days=days))
-        log(f"{source}: загрузка {d_from} … {today} ({'Meta Marketing API' if via == 'meta_api' else 'Windsor.ai'})")
-        try:
-            fresh = fetch_meta_api(cfg, d_from, today, rates) if via == "meta_api" \
-                else fetch_ads(source, cfg, d_from, today, rates)
-            ads_via[source] = via
-        except Exception as e:
-            errors.append(f"{source}: {e}")
-            log(f"ОШИБКА {source}: {e}")
+        exists = any(a["s"] == source and (source != "meta" or "a" in a) for a in ads)
+        fresh = None
+        for i, via in enumerate(candidates):
+            if i == 0:
+                # при смене источника данных перезагружаем всю историю
+                have = exists and prev_via.get(source, "windsor") == via
+            else:
+                # запасной источник только догружает свежие дни, историю не трогаем
+                have = exists
+            d_from = start_date if (full or not have) else max(start_date, today - dt.timedelta(days=days))
+            log(f"{source}: загрузка {d_from} … {today} ({via_names[via]})")
+            try:
+                if via == "meta_api":
+                    fresh = fetch_meta_api(cfg, d_from, today, rates)
+                elif via == "google_ads_api":
+                    fresh = fetch_google_api(cfg, d_from, today, rates)
+                else:
+                    fresh = fetch_ads(source, cfg, d_from, today, rates)
+                if i == 0:
+                    ads_via[source] = via
+                break
+            except Exception as e:
+                errors.append(f"{source} ({via_names[via]}): {e}")
+                log(f"ОШИБКА {source} ({via_names[via]}): {e}")
+        if fresh is None:
             continue
         lo = d_from.isoformat()
         ads = [a for a in ads if not (a["s"] == source and a["d"] >= lo)] + fresh

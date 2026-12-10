@@ -23,6 +23,10 @@
 
   "google": {
     "enabled": true,
+    "source": "google_ads_api",
+    "_source_comment": "google_ads_api — напрямую из Google Ads API (секрет GOOGLE_ADS_SA_KEY, сервисный аккаунт с доступом «Только чтение»); без ключа или при ошибке — через Windsor.ai",
+    "api_version": "v26",
+    "login_customer_id": "",
     "account_id": "891-390-9488",
     "clicks_field": "clicks",
     "conversion_fields": {
