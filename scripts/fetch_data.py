@@ -354,15 +354,14 @@ def fetch_meta_api(cfg: dict, d_from: dt.date, d_to: dt.date, rates: Rates) -> l
 # Реклама: Google Ads API напрямую (сервисный аккаунт)
 # --------------------------------------------------------------------------- #
 
-def google_access_token() -> str:
+def google_access_token(scope: str = "https://www.googleapis.com/auth/adwords") -> str:
     from google.auth.transport.requests import Request
     from google.oauth2 import service_account
     try:
         info = json.loads(env("GOOGLE_ADS_SA_KEY"))
     except ValueError:
         raise RuntimeError("GOOGLE_ADS_SA_KEY — не JSON-ключ сервисного аккаунта") from None
-    creds = service_account.Credentials.from_service_account_info(
-        info, scopes=["https://www.googleapis.com/auth/adwords"])
+    creds = service_account.Credentials.from_service_account_info(info, scopes=[scope])
     try:
         creds.refresh(Request())
     except Exception as e:
@@ -431,6 +430,110 @@ def fetch_google_api(cfg: dict, d_from: dt.date, d_to: dt.date, rates: Rates) ->
 
 
 # --------------------------------------------------------------------------- #
+# Google Analytics 4 (Data API)
+# --------------------------------------------------------------------------- #
+
+def ga4_report(pid: str, token: str, d_from: dt.date, d_to: dt.date, dims: list, metrics: list,
+               events: list = None) -> list:
+    """runReport с постраничной выгрузкой. Возвращает [[значения измерений..., значения метрик...], ...]."""
+    url = f"https://analyticsdata.googleapis.com/v1beta/properties/{pid}:runReport"
+    body = {
+        "dateRanges": [{"startDate": d_from.isoformat(), "endDate": d_to.isoformat()}],
+        "dimensions": [{"name": d} for d in dims],
+        "metrics": [{"name": m} for m in metrics],
+        "limit": 100000,
+        "keepEmptyRows": False,
+    }
+    if events:
+        body["dimensionFilter"] = {"filter": {"fieldName": "eventName", "inListFilter": {"values": events}}}
+    out, offset = [], 0
+    while True:
+        body["offset"] = offset
+        for attempt in range(5):
+            r = session.post(url, json=body, headers={"Authorization": f"Bearer {token}"}, timeout=300)
+            if r.status_code in (429, 500, 503) and attempt < 4:
+                time.sleep(20 * (attempt + 1))
+                continue
+            break
+        try:
+            j = r.json()
+        except ValueError:
+            j = {}
+        if r.status_code != 200:
+            err = (j or {}).get("error", {})
+            raise RuntimeError(f"GA4 Data API: HTTP {r.status_code} {err.get('status', '')} {err.get('message', '')}".strip())
+        rows = j.get("rows", [])
+        for row in rows:
+            out.append([v.get("value", "") for v in row.get("dimensionValues", [])] +
+                       [v.get("value", "0") for v in row.get("metricValues", [])])
+        offset += len(rows)
+        if not rows or offset >= int(j.get("rowCount", 0)):
+            break
+    return out
+
+
+def short_path(url: str) -> str:
+    """Путь страницы без параметров и домена, не длиннее 80 символов."""
+    p = (url or "").split("?")[0].split("#")[0]
+    p = re.sub(r"^https?://[^/]+", "", p)
+    return p[:80] or "/"
+
+
+def fetch_ga4(cfg: dict, prev: dict, full: bool, today: dt.date) -> tuple:
+    """Ключевые события по минутам (вся история) и сессии по часам (последние hourly_days дней)."""
+    pid = str(cfg["property_id"])
+    token = google_access_token("https://www.googleapis.com/auth/analytics.readonly")
+    start = dt.date.fromisoformat(cfg.get("start_date") or CONFIG["start_date"])
+    refresh = int(cfg.get("refresh_days", 3))
+    hourly_from = today - dt.timedelta(days=int(cfg.get("hourly_days", 120)))
+
+    prev_ev, prev_hr = ([], []) if full else (prev.get("ga_ev", []), prev.get("ga_hr", []))
+    ev_from = start if (full or not prev_ev or prev.get("ga_property") != pid) \
+        else max(start, today - dt.timedelta(days=refresh))
+    hr_from = hourly_from if (full or not prev_hr or prev.get("ga_property") != pid) \
+        else max(hourly_from, today - dt.timedelta(days=refresh))
+
+    # 1) ключевые события с точностью до минуты; код заявки передаётся в link_text события wa_lead
+    log(f"ga4: события {ev_from} … {today}")
+    ev_cut = ev_from.strftime("%Y%m%d")
+    ga_ev = [e for e in prev_ev if e["m"][:8] < ev_cut]
+    dims = ["dateHourMinute", "eventName", "sessionSource", "sessionMedium", "sessionCampaignName",
+            "sessionManualAdContent", "landingPage", "linkText"]
+    code_re = re.compile(cfg.get("lead_code_regex", r"RC-[A-Z0-9]{4,6}"))
+    start_chunk = ev_from
+    while start_chunk <= today:
+        end_chunk = min(start_chunk + dt.timedelta(days=89), today)
+        for v in ga4_report(pid, token, start_chunk, end_chunk, dims, ["eventCount"], cfg.get("key_events")):
+            m, e, s, md, c, ac, lp, lt, n = v
+            code = code_re.search(lt or "")
+            row = {"m": m, "e": e, "s": s, "md": md, "c": c, "n": int(num(n))}
+            if ac and ac not in ("(not set)", "(none)"):
+                row["ac"] = ac[:60]
+            if lp and lp not in ("(not set)",):
+                row["lp"] = short_path(lp)
+            if code:
+                row["k"] = code.group(0)
+            ga_ev.append(row)
+        start_chunk = end_chunk + dt.timedelta(days=1)
+
+    # 2) сессии по часам и источникам
+    log(f"ga4: сессии {hr_from} … {today}")
+    hr_cut = hr_from.strftime("%Y%m%d")
+    old_cut = hourly_from.strftime("%Y%m%d")
+    ga_hr = [h for h in prev_hr if old_cut <= h["h"][:8] < hr_cut]
+    for v in ga4_report(pid, token, hr_from, today,
+                        ["dateHour", "sessionSource", "sessionMedium", "sessionCampaignName"],
+                        ["sessions", "engagedSessions"]):
+        h, s, md, c, ss, es = v
+        if int(num(ss)) or int(num(es)):
+            ga_hr.append({"h": h, "s": s, "md": md, "c": c, "ss": int(num(ss)), "es": int(num(es))})
+
+    ga_ev.sort(key=lambda e: e["m"])
+    ga_hr.sort(key=lambda h: h["h"])
+    return ga_ev, ga_hr
+
+
+# --------------------------------------------------------------------------- #
 # Битрикс24
 # --------------------------------------------------------------------------- #
 
@@ -493,6 +596,18 @@ def resolve_revenue_field() -> str:
     code = found[0]
     log(f"  Битрикс24: выручка из поля «{want}» ({code}, тип {fields[code].get('type')})")
     return code
+
+
+def local_minute(s: str) -> str:
+    """'2026-12-10T14:32:05+05:00' → '202612101432' в часовом поясе отчётов GA4 (config ga4.utc_offset_hours)."""
+    try:
+        t = dt.datetime.fromisoformat(s)
+        if t.tzinfo:
+            off = float(CONFIG.get("ga4", {}).get("utc_offset_hours", 5))
+            t = t.astimezone(dt.timezone(dt.timedelta(hours=off)))
+        return t.strftime("%Y%m%d%H%M")
+    except (ValueError, TypeError):
+        return re.sub(r"\D", "", s or "")[:12]
 
 
 def parse_money(value, default_cur: str) -> tuple:
@@ -560,6 +675,9 @@ def fetch_bitrix(prev: dict, rates: Rates, full: bool) -> tuple:
                 "am": round(amount_base, 2), "ch": channel_of(d),
                 "cat": int(num(d.get("CATEGORY_ID"))),
                 "uc": d.get("UTM_CAMPAIGN") or None,
+                # время создания до минуты (часовой пояс портала) и исходный источник — для склейки с GA4
+                "tm": local_minute(d.get("DATE_CREATE") or ""),
+                "sid": d.get("SOURCE_ID") or "",
             }
             n += 1
         if len(batch) < 50:
@@ -674,8 +792,8 @@ def main():
     deals, stages, categories = prev.get("deals", []), prev.get("stages", {}), prev.get("categories", {})
     revenue_field = prev.get("revenue_field")
     bitrix_synced = prev.get("bitrix_synced_at")
-    if deals and any("cat" not in d for d in deals):
-        log("Битрикс24: в сохранённых сделках нет воронки — перезагружаю все сделки")
+    if deals and any("cat" not in d or "tm" not in d for d in deals):
+        log("Битрикс24: в сохранённых сделках не хватает полей — перезагружаю все сделки")
         prev = {**prev, "deals": [], "bitrix_synced_at": None}
     if CONFIG["bitrix"].get("enabled") and env("BITRIX_WEBHOOK_URL"):
         try:
@@ -687,6 +805,27 @@ def main():
             log(f"ОШИБКА Битрикс24: {e}")
     elif CONFIG["bitrix"].get("enabled"):
         log("Битрикс24: нет BITRIX_WEBHOOK_URL — пропускаю")
+
+    # --- Google Analytics 4 ---
+    ga_cfg = CONFIG.get("ga4", {})
+    ga_ev, ga_hr = prev.get("ga_ev", []), prev.get("ga_hr", [])
+    ga_property = prev.get("ga_property")
+    if ga_cfg.get("enabled") and ga_cfg.get("property_id") and env("GOOGLE_ADS_SA_KEY"):
+        try:
+            ga_ev, ga_hr = fetch_ga4(ga_cfg, prev, full, today)
+            ga_property = str(ga_cfg["property_id"])
+            log("ga4: готово")
+        except Exception as e:
+            errors.append(f"ga4: {e}")
+            log(f"ОШИБКА GA4: {e}")
+
+    # --- склейка сделок с действиями на сайте ---
+    try:
+        from attribution import attribute
+        attribute(deals, ga_ev, CONFIG)
+    except Exception as e:
+        errors.append(f"склейка: {e}")
+        log(f"ОШИБКА склейки: {type(e).__name__}: {e}")
 
     ads.sort(key=lambda a: (a["d"], a["s"], a["c"]))
     payload = {
@@ -705,6 +844,10 @@ def main():
         "deals": deals,
         "stages": stages,
         "categories": categories,
+        "ga_property": ga_property,
+        "ga_ev": ga_ev,
+        "ga_hr": ga_hr,
+        "ga_key_events": ga_cfg.get("key_events", []),
         "pipeline_rules": CONFIG.get("pipeline_rules", {}),
         "rates": rates.cache,
     }

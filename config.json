@@ -34,6 +34,25 @@
     }
   },
 
+  "ga4": {
+    "enabled": true,
+    "property_id": "459693075",
+    "utc_offset_hours": 5,
+    "_comment": "GA4 «RentaCars new» (поток G-GZKSMB2JE5). Доступ: сервисный аккаунт из GOOGLE_ADS_SA_KEY с ролью «Читатель».",
+    "key_events": ["click_wa", "wa_lead", "click_num", "click_instagram", "RC Sent Form 2026", "pay_success", "form_bron", "form_contacts", "purchase"],
+    "hourly_days": 120,
+    "refresh_days": 3,
+    "lead_code_regex": "RC-[A-Z0-9]{4,6}"
+  },
+
+  "attribution": {
+    "_comment": "Склейка сделок с сайтом: код заявки RC-XXXX в первом сообщении WhatsApp, код объявления Meta, либо по времени клика (окно в минутах относительно создания сделки).",
+    "click_events": ["click_wa", "wa_lead"],
+    "site_whatsapp_source_ids": [],
+    "time_window_min": [-10, 2],
+    "meta_ad_codes": {}
+  },
+
   "pipeline_rules": {
     "_comment": "Привязка рекламы к воронкам Битрикс24. Правила проверяются по порядку: если в названии кампании или группы объявлений (Meta) есть одно из слов match — строка относится к воронке pipeline. Если ни одно правило не подошло — берётся default для источника; null = «Без воронки».",
     "rules": [
