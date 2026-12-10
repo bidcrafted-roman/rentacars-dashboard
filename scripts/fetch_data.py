@@ -751,7 +751,8 @@ def fetch_bitrix(prev: dict, rates: Rates, full: bool) -> tuple:
     else:
         flt[">=DATE_CREATE"] = CONFIG["start_date"]
         log(f"  Битрикс24: все сделки с {CONFIG['start_date']}")
-    cats = CONFIG["bitrix"].get("category_ids") or []
+    all_cats = fetch_categories(prev)
+    cats = resolve_category_ids(all_cats)
     if cats:
         flt["@CATEGORY_ID"] = cats
     passes = [flt]
@@ -822,12 +823,34 @@ def fetch_bitrix(prev: dict, rates: Rates, full: bool) -> tuple:
         log(f"  Битрикс24: не удалось получить стадии: {e}")
         stages = prev.get("stages", {})
 
-    categories = fetch_categories(prev)
+    categories = {k: v for k, v in all_cats.items() if not cats or int(k) in cats}
+    log(f"  Битрикс24: воронки {', '.join(categories.values())}")
     return sorted(deals.values(), key=lambda d: d["id"]), stages, categories, rev_field
 
 
+def _cat_key(name) -> str:
+    return re.sub(r"[^0-9a-zа-я]", "", str(name).lower().replace("ё", "е"))
+
+
+def resolve_category_ids(all_cats: dict) -> list:
+    """bitrix.category_ids: ID воронок или их названия как в Битрикс24 (например "Чат Бот 2026")."""
+    wanted = CONFIG["bitrix"].get("category_ids") or []
+    by_name = {_cat_key(v): int(k) for k, v in all_cats.items()}
+    ids = []
+    for c in wanted:
+        if isinstance(c, int) or str(c).strip().isdigit():
+            ids.append(int(c))
+        elif _cat_key(c) in by_name:
+            ids.append(by_name[_cat_key(c)])
+        else:
+            log(f"  Битрикс24: воронка «{c}» не найдена — пропускаю")
+    if wanted and not ids:
+        raise RuntimeError("ни одна воронка из bitrix.category_ids не найдена")
+    return sorted(set(ids))
+
+
 def fetch_categories(prev: dict) -> dict:
-    """Названия воронок сделок: {id: name}."""
+    """Названия всех воронок сделок: {id: name}."""
     cats = {}
     try:
         j = bx("crm.category.list", {"entityTypeId": 2})
@@ -842,10 +865,6 @@ def fetch_categories(prev: dict) -> dict:
         except Exception as e:
             log(f"  Битрикс24: не удалось получить воронки: {e}")
             return prev.get("categories", {})
-    allowed = [str(c) for c in CONFIG["bitrix"].get("category_ids") or []]
-    if allowed:
-        cats = {k: v for k, v in cats.items() if k in allowed}
-    log(f"  Битрикс24: воронки {', '.join(cats.values())}")
     return cats
 
 
