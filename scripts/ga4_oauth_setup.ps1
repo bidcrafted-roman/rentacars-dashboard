@@ -12,7 +12,8 @@ param(
   [string]$ClientFile = "",
   [string]$Repo = "bidcrafted-roman/rentacars-dashboard",
   [string]$PropertyId = "459693075",
-  [switch]$KeepClientFile
+  [switch]$KeepClientFile,
+  [switch]$NoBrowser
 )
 $ErrorActionPreference = 'Stop'
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
@@ -53,10 +54,15 @@ $query = [ordered]@{
   code_challenge = $challenge; code_challenge_method = 'S256'; state = $state
 }
 $qs = ($query.GetEnumerator() | ForEach-Object { $_.Key + '=' + [Uri]::EscapeDataString([string]$_.Value) }) -join '&'
+$authUrl = "https://accounts.google.com/o/oauth2/v2/auth?$qs"
+$urlFile = Join-Path $env:TEMP 'rentacars_ga4_oauth_url.txt'
+Set-Content -LiteralPath $urlFile -Value $authUrl -Encoding ASCII
 Write-Host ''
-Write-Host 'Открываю браузер. Выберите аккаунт с доступом к GA4 «RentaCars new» и разрешите просмотр данных Google Analytics.'
+Write-Host 'Выберите аккаунт с доступом к GA4 «RentaCars new» и разрешите просмотр данных Google Analytics.'
 Write-Host 'Если Google предупредит, что приложение не проверено: «Дополнительно» → «Перейти на страницу Rentacars dashboard».'
-Start-Process "https://accounts.google.com/o/oauth2/v2/auth?$qs"
+Write-Host "Ссылка на окно согласия сохранена в $urlFile"
+if (-not $NoBrowser) { try { Start-Process $authUrl } catch { Write-Warning 'Браузер не открылся — откройте ссылку из файла вручную.' } }
+Write-Host 'Жду ответа Google...'
 
 try {
   $ctx = $listener.GetContext()
@@ -67,7 +73,7 @@ try {
   $ctx.Response.ContentType = 'text/html; charset=utf-8'
   $ctx.Response.OutputStream.Write($page, 0, $page.Length)
   $ctx.Response.Close()
-} finally { $listener.Stop() }
+} finally { $listener.Stop(); Remove-Item -LiteralPath $urlFile -ErrorAction SilentlyContinue }
 if (-not $p['code']) { throw "Google не дал доступ: $($p['error'])" }
 if ($p['state'] -ne $state) { throw 'Ответ не от этого запроса (state) — запустите скрипт ещё раз.' }
 
