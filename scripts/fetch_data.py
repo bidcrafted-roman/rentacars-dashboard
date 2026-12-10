@@ -673,8 +673,9 @@ def fetch_first_messages(deals: list, today: dt.date) -> None:
     promo_re = re.compile(r"\b(" + "|".join(map(re.escape, promo)) + r")\b", re.I) if promo else None
     meta_re = re.compile(acfg.get("meta_ad_code_regex", r"\(M(\d{1,4})\)"))
 
+    msg_cats = {int(c) for c in acfg.get("message_pipelines") or [] if str(c).strip().isdigit()}
     todo = [d for d in deals if not d.get("fm") and (d.get("tm") or "")[:8] >= since
-            and str(d.get("sid") or "").startswith(prefixes)]
+            and (str(d.get("sid") or "").startswith(prefixes) or d.get("cat") in msg_cats)]
     if not todo:
         return
     log("  Битрикс24: первые сообщения WhatsApp")
