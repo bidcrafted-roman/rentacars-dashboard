@@ -118,6 +118,12 @@ const S = {
 let IDX = null;
 let chart = null;
 
+// Успешная сделка: финальная успешная стадия или стадия из bitrix.success_stages («Предоплата/Бронь» и т. п.).
+// ws — дата успеха (первый переход на стадию успеха), если она не совпадает с датой закрытия.
+const isWon = (x) => !!x.ws || x.st === 'S';
+const wonDay = (x) => x.ws || (x.st === 'S' ? x.dz : null);
+const inWork = (x) => x.st === 'P' && !x.ws;
+
 /** Воронка для строки рекламы по правилам из config.json (pipeline_rules). '' — без воронки. */
 function assignPipelines(data) {
   const rules = data.pipeline_rules || {};
@@ -150,7 +156,8 @@ function buildIndex(data) {
   }
   for (const d of data.deals) {
     push(dc, d.dc, d);
-    if (d.dz) push(dz, d.dz, d);
+    // итог сделки: успех — в день успеха, провал — в день закрытия
+    push(dz, wonDay(d) || (d.st === 'F' ? d.dz : null), d);
     if (d.dc && (!min || d.dc < min)) min = d.dc;
   }
   // GA4: события по минутам и сессии по часам, сгруппированные по дате
@@ -219,7 +226,7 @@ function metricsFor(from, to, channel = S.channel, pl = S.pipeline) {
     const cz = IDX.dz.get(d);
     if (cz) for (const x of cz) {
       if (!catOk(x, pl) || !adDeal(dealCh(x), channel)) continue;
-      if (x.st === 'S') { a.dw++; a.rev += x.am || 0; }
+      if (isWon(x)) { a.dw++; a.rev += x.am || 0; }
       else if (x.st === 'F') a.df++;
     }
   }
@@ -517,11 +524,11 @@ function dealStats(from, to) {
   for (const ch of [...AD_CH, 'other']) out[ch] = { n: 0, p: 0, w: 0, f: 0, rev: 0 };
   if (!from || !to) return out;
   for (const d of eachDay(from, to)) {
-    for (const x of IDX.dc.get(d) || []) { if (!catOk(x)) continue; const o = out[dealCh(x)] || out.other; o.n++; if (x.st === 'P') o.p++; }
+    for (const x of IDX.dc.get(d) || []) { if (!catOk(x)) continue; const o = out[dealCh(x)] || out.other; o.n++; if (inWork(x)) o.p++; }
     for (const x of IDX.dz.get(d) || []) {
       if (!catOk(x)) continue;
       const o = out[dealCh(x)] || out.other;
-      if (x.st === 'S') { o.w++; o.rev += x.am || 0; } else if (x.st === 'F') o.f++;
+      if (isWon(x)) { o.w++; o.rev += x.am || 0; } else if (x.st === 'F') o.f++;
     }
   }
   return out;
@@ -560,7 +567,7 @@ function renderStages() {
       const name = st[x.sg]?.n || x.sg;
       const key = S.pipeline === 'all' ? name : x.sg;
       let g = groups.get(key);
-      if (!g) groups.set(key, g = { name, n: 0, o: st[x.sg]?.o ?? 9999, won: x.st === 'S', fail: x.st === 'F' });
+      if (!g) groups.set(key, g = { name, n: 0, o: st[x.sg]?.o ?? 9999, won: isWon(x), fail: x.st === 'F' });
       g.n++; g.o = Math.min(g.o, st[x.sg]?.o ?? 9999);
       total++;
     }
@@ -588,11 +595,11 @@ function pipelineStats(from, to) {
       const o = get(String(x.cat));
       o.n++;
       { const c = dealCh(x); if (AD_CH.includes(c)) o[c]++; }
-      if (x.st === 'P') o.p++;
+      if (inWork(x)) o.p++;
     }
     for (const x of IDX.dz.get(d) || []) {
       const o = get(String(x.cat));
-      if (x.st === 'S') {
+      if (isWon(x)) {
         o.w++; o.rev += x.am || 0;
         if (AD_CH.includes(dealCh(x))) { o.wAd++; o.revAd += x.am || 0; }
       } else if (x.st === 'F') o.f++;
@@ -654,7 +661,7 @@ function siteMetricsFor(from, to, channel = S.channel, pl = S.pipeline) {
     for (const x of IDX.dc.get(d) || []) {
       if (!catOk(x, pl)) continue;
       if (isWaDeal(x)) a.dwa++;
-      if (x.at && chMatch(x.at.ch, channel)) { a.dm++; if (x.st === 'S') { a.dmw++; a.dmr += x.am || 0; } }
+      if (x.at && chMatch(x.at.ch, channel)) { a.dm++; if (isWon(x)) { a.dmw++; a.dmr += x.am || 0; } }
     }
   }
   if (!a.hasHr) a.ss = null;
@@ -811,7 +818,7 @@ function sourceStats(from, to) {
     for (const x of IDX.dc.get(d) || []) {
       if (!x.at || !catOk(x) || !chMatch(x.at.ch, S.channel)) continue;
       const o = get(x.at.src, x.at.med, x.at.camp);
-      o.dm++; if (x.st === 'S') { o.dmw++; o.dmr += x.am || 0; }
+      o.dm++; if (isWon(x)) { o.dmw++; o.dmr += x.am || 0; }
     }
   }
   for (const o of m.values()) o.scr = o.ss ? (o.wa + o.call + o.form) / o.ss : null;
@@ -859,7 +866,7 @@ function metaAdStats(from, to) {
       if (!x.at || x.at.ch !== 'meta' || !catOk(x)) continue;
       const aid = x.at.ad && IDX.adName.has(x.at.ad) ? x.at.ad : '_none';
       const o = get(aid, IDX.adName.get(aid));
-      o.dm++; if (x.st === 'S') { o.dmw++; o.dmr += x.am || 0; }
+      o.dm++; if (isWon(x)) { o.dmw++; o.dmr += x.am || 0; }
     }
   }
   for (const o of m.values()) { o.cpa = o.cv ? o.sp / o.cv : null; o.cpd = o.dm ? o.sp / o.dm : null; o.cpw = o.dmw ? o.sp / o.dmw : null; }
@@ -896,7 +903,7 @@ function renderJourneys() {
     return `<tr><td>${at.via === 'code' || at.via === 'time' ? fmtMinute(at.t) : '—'}</td><td>${esc(EV_NAME[at.ev] || (at.med === 'ctwa' ? 'WhatsApp из рекламы' : 'WhatsApp'))}</td>
       <td>${dot(at.ch)}${esc((at.src || '—') + ' / ' + (at.med || '—'))}</td><td class="wrap">${esc(at.camp || '—')}</td><td class="wrap">${esc(ad || '—')}</td>
       <td class="wrap">${esc(at.lp || '—')}</td><td>${link}</td><td>${fmtMinute(x.tm)}</td><td>${esc(pipelineName(x.cat))}</td>
-      <td>${esc(st[x.sg]?.n || x.sg || '')}</td><td>${x.st === 'S' ? fmt(x.am, 'money') : '—'}</td><td><span class="via ${at.via === 'code' ? 'code' : ''}">${VIA_NAME[at.via] || at.via}</span></td></tr>`;
+      <td>${esc(st[x.sg]?.n || x.sg || '')}</td><td>${isWon(x) ? fmt(x.am, 'money') : '—'}</td><td><span class="via ${at.via === 'code' ? 'code' : ''}">${VIA_NAME[at.via] || at.via}</span></td></tr>`;
   }).join('') || '<tr><td colspan="12" class="muted">Нет сопоставленных сделок за период</td></tr>';
   $('#t-journeys').innerHTML = head + '<tbody>' + rows + '</tbody>';
   $('#journey-note').textContent = total > 150 ? `Показаны 150 последних из ${fmt(total)}. Уточните период или поиск.` : '';
@@ -988,6 +995,11 @@ function start(data, demo = false) {
   const upd = data.generated_at ? new Date(data.generated_at) : null;
   $('#updated').textContent = demo ? 'Сгенерированные данные для примера'
     : `Обновлено: ${upd ? upd.toLocaleString('ru-RU', { dateStyle: 'medium', timeStyle: 'short' }) : '—'} · данные с ${fmtDate(IDX.min)}`;
+  const succ = (data.success_stages || []).map((s) => `«${s}»`).join(', ');
+  document.querySelectorAll('[data-succ]').forEach((el) => {
+    el.textContent = succ ? `сделки на стадиях ${succ} и закрытые успешно — в день первого перехода на эти стадии`
+      : 'сделки, закрытые успешно в периоде';
+  });
   const errs = data.errors || [];
   $('#errors').hidden = !errs.length;
   $('#errors').textContent = errs.length ? 'При последнем обновлении были ошибки: ' + errs.join('; ') : '';
@@ -1104,8 +1116,8 @@ function demoData() {
     yandex: [['almaty_yandex_search_keyword', 6, 0.06, 0.1, 0.2], ['astana_yandex_search_keywords', 4, 0.05, 0.1, 0.3], ['cis_yandex_search_keywords', 7, 0.07, 0.08, 0.15], ['shymkent_yandex_epk_keywords', 3, 0.05, 0.1, 0.3]],
   };
   const stages = {
-    NEW: { n: 'Новая заявка', o: 10 }, PREPARATION: { n: 'Подбор авто', o: 20 }, PREPAYMENT_INVOICE: { n: 'Предоплата', o: 30 },
-    EXECUTING: { n: 'Авто выдано', o: 40 }, WON: { n: 'Сделка успешна', o: 50 }, LOSE: { n: 'Отказ', o: 60 },
+    NEW: { n: 'Новая заявка', o: 10 }, PREPARATION: { n: 'Подбор авто', o: 20 }, PREPAYMENT_INVOICE: { n: 'Предоплата/Бронь', o: 30, w: 1 },
+    EXECUTING: { n: 'Оплата принята/Машина выдана', o: 40, w: 1 }, WON: { n: 'Сделка успешна', o: 50 }, LOSE: { n: 'Отказ', o: 60 },
   };
   const start = '2025-01-01', end = todayStr();
   const ads = [], deals = [];
@@ -1151,6 +1163,9 @@ function demoData() {
           const cat = /shymkent/i.test(nm) ? 3 : /astana|астана/i.test(nm) ? 5 : 2;
           const tm = minuteOf();
           const deal = { id: id++, dc: d, dz, st, sg, am: st === 'S' ? Math.round(180 + rnd() * 900) : 0, ch: s, cat, tm, sid: 'WZdemo' };
+          // стадии успеха до закрытия: «Предоплата/Бронь», «Оплата принята/Машина выдана»
+          if (st === 'P' && stages[sg].w) { deal.ws = addDays(d, Math.min(lag, 2)) > end ? end : addDays(d, Math.min(lag, 2)); deal.am = Math.round(180 + rnd() * 900); }
+          else if (st === 'S' && dz && lag > 1) deal.ws = addDays(d, 1);
           // как сделка нашлась на сайте (только за последние 60 дней — как в реальной загрузке)
           const r2 = rnd();
           if (recent && (s === 'google' || s === 'yandex')) {
@@ -1211,6 +1226,7 @@ function demoData() {
   return {
     version: 1, project: 'Rentacars', base_currency: 'USD', generated_at: new Date().toISOString(),
     sources: { meta: true, google: true, yandex: true }, errors: [], ads, deals, stages, ga_hr, ga_ev, crm_url: '',
+    success_stages: ['Предоплата/Бронь', 'Оплата принята/Машина выдана'],
     categories: { 2: 'Отдел продаж Алматы', 3: 'Отдел продаж Шымкент', 5: 'Отдел продаж Астана' },
     pipeline_rules: {
       rules: [

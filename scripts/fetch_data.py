@@ -755,6 +755,78 @@ def resolve_revenue_field() -> str:
 MESSAGE_KEYS = ("fm", "lc", "pc", "mc", "fb")
 
 
+# --- успешные сделки: финальная успешная стадия + стадии из bitrix.success_stages ---
+
+def _stage_key(name) -> str:
+    return re.sub(r"\s+", "", str(name or "").lower().replace("ё", "е"))
+
+
+def success_sig() -> str:
+    names = sorted(_stage_key(s) for s in CONFIG["bitrix"].get("success_stages") or [])
+    return hashlib.sha1(json.dumps(names, ensure_ascii=False).encode()).hexdigest()[:12] if names else ""
+
+
+def stage_category(entity_id) -> int:
+    """DEAL_STAGE → 0, DEAL_STAGE_5 → 5, не стадия сделки → -1."""
+    m = re.fullmatch(r"DEAL_STAGE(?:_(\d+))?", str(entity_id or ""))
+    return int(m.group(1) or 0) if m else -1
+
+
+def success_stage_ids(stages: dict, cats: list, all_cats: dict) -> set:
+    """ID промежуточных стадий из bitrix.success_stages (по названию) в выбранных воронках."""
+    wanted = {_stage_key(s): s for s in CONFIG["bitrix"].get("success_stages") or []}
+    ids, found = set(), {}
+    for sid, s in stages.items():
+        k = _stage_key(s.get("n"))
+        if k in wanted and s.get("c", -1) >= 0 and (not cats or s["c"] in cats):
+            ids.add(sid)
+            found.setdefault(k, set()).add(s["c"])
+    for k, name in wanted.items():
+        got = found.get(k, set())
+        if not got:
+            log(f"  Битрикс24: стадия «{name}» не найдена ни в одной воронке")
+            continue
+        miss = [all_cats.get(str(c), str(c)) for c in cats if c not in got]
+        log(f"  Битрикс24: успешной считается стадия «{name}» (воронок: {len(got)})"
+            + (f"; её нет в воронках: {', '.join(miss)}" if miss else ""))
+    return ids
+
+
+def fetch_success_history(deals: dict, win_ids: set, since: str) -> int:
+    """Первый переход сделок на стадии успеха из истории стадий Битрикс24 → deal["wp"] (дата)."""
+    changed = 0
+    for sid in sorted(win_ids):
+        start = 0
+        while True:
+            j = bx("crm.stagehistory.list", {"entityTypeId": 2, "order": {"ID": "ASC"},
+                                             "filter": {"STAGE_ID": sid, ">=CREATED_TIME": since},
+                                             "select": ["OWNER_ID", "STAGE_ID", "CREATED_TIME"], "start": start})
+            for it in (j.get("result") or {}).get("items", []) or []:
+                d = deals.get(int(num(it.get("OWNER_ID"))))
+                day = str(it.get("CREATED_TIME") or "")[:10]
+                if d is not None and day and (not d.get("wp") or day < d["wp"]):
+                    d["wp"] = day
+                    changed += 1
+            if not j.get("next"):
+                break
+            start = j["next"]
+            time.sleep(0.3)
+    return changed
+
+
+def success_day(d: dict, win_ids: set):
+    """Дата успеха сделки: первый переход на стадию успеха (история) или дата закрытия; None — не успешная."""
+    if d.get("st") == "S":
+        days = [d.get("wp"), d.get("dz")]
+    elif d.get("st") == "P" and d.get("sg") in win_ids:
+        days = [d.get("wp"), d.get("mv")]
+    else:
+        return None
+    dc = d.get("dc") or ""
+    days = [x for x in days if x and x >= dc]
+    return min(days) if days else (d.get("dz") or dc or None)
+
+
 def bx_batch(cmds: dict) -> dict:
     """Пакетный вызов REST Битрикс24 (до 50 команд). cmds: {ключ: (метод, параметры)}."""
     from urllib.parse import urlencode
@@ -899,7 +971,29 @@ def fetch_bitrix(prev: dict, rates: Rates, full: bool) -> tuple:
         log(f"  Битрикс24: новые воронки {new_cats} — загружаю их сделки с {CONFIG['start_date']}")
         passes.append({">=DATE_CREATE": CONFIG["start_date"], "@CATEGORY_ID": new_cats})
 
-    select = ["ID", "DATE_CREATE", "CLOSEDATE", "CLOSED", "STAGE_ID", "STAGE_SEMANTIC_ID",
+    # стадии (названия, порядок, воронка) и стадии, которые считаются успехом
+    stages, win_ids = {}, set()
+    try:
+        st = bx("crm.status.list", {"order": {"SORT": "ASC"}})
+        for s in st.get("result", []):
+            cat = stage_category(s.get("ENTITY_ID"))
+            if cat >= 0:
+                stages[s["STATUS_ID"]] = {"n": s.get("NAME"), "o": int(num(s.get("SORT"))), "c": cat}
+        win_ids = success_stage_ids(stages, cats, all_cats)
+        for sid in win_ids:
+            stages[sid]["w"] = 1
+    except Exception as e:
+        log(f"  Битрикс24: не удалось получить стадии: {e}")
+        stages = prev.get("stages", {})
+        win_ids = {k for k, v in stages.items() if v.get("w")}
+    sig = success_sig()
+    sig_changed = prev.get("success_sig") != sig
+    if win_ids and last_sync and sig_changed:
+        # сделки, которые сейчас на стадиях успеха, перечитываются (нужна дата последнего перехода)
+        log("  Битрикс24: изменились стадии успеха — перечитываю сделки на них")
+        passes.append({">=DATE_CREATE": CONFIG["start_date"], "@STAGE_ID": sorted(win_ids)})
+
+    select = ["ID", "DATE_CREATE", "CLOSEDATE", "CLOSED", "STAGE_ID", "STAGE_SEMANTIC_ID", "MOVED_TIME",
               "OPPORTUNITY", "CURRENCY_ID", "SOURCE_ID", "UTM_SOURCE", "UTM_MEDIUM", "UTM_CAMPAIGN", "CATEGORY_ID"]
     if rev_field not in select:
         select.append(rev_field)
@@ -924,10 +1018,13 @@ def fetch_bitrix(prev: dict, rates: Rates, full: bool) -> tuple:
             "tm": local_minute(d.get("DATE_CREATE") or ""),
             "sid": d.get("SOURCE_ID") or "",
         }
+        # на промежуточной стадии успеха — дата последнего перехода (запасная дата успеха)
+        if sem == "P" and d.get("STAGE_ID") in win_ids and d.get("MOVED_TIME"):
+            deals[deal_id]["mv"] = str(d["MOVED_TIME"])[:10]
         # признаки из первого сообщения клиента считываются один раз — переносим их при обновлении сделки
         old = prev_deals.get(deal_id)
         if old:
-            for k in MESSAGE_KEYS:
+            for k in MESSAGE_KEYS + ("wp",):
                 if k in old:
                     deals[deal_id][k] = old[k]
         return deal_id
@@ -949,19 +1046,48 @@ def fetch_bitrix(prev: dict, rates: Rates, full: bool) -> tuple:
             time.sleep(0.5)
     log(f"  Битрикс24: получено {n} сделок, всего в базе {len(deals)}")
 
-    stages = {}
-    try:
-        st = bx("crm.status.list", {"order": {"SORT": "ASC"}})
-        for s in st.get("result", []):
-            if str(s.get("ENTITY_ID", "")).startswith("DEAL_STAGE"):
-                stages[s["STATUS_ID"]] = {"n": s.get("NAME"), "o": int(num(s.get("SORT")))}
-    except Exception as e:
-        log(f"  Битрикс24: не удалось получить стадии: {e}")
-        stages = prev.get("stages", {})
+    # дата успеха: первый переход на стадию успеха по истории стадий (инкрементально)
+    hist_at = prev.get("stagehist_synced_at")
+    if win_ids:
+        h_started = dt.datetime.now(dt.timezone.utc).replace(tzinfo=None).isoformat(timespec="seconds")
+        h_full = full or not hist_at or sig_changed
+        since = CONFIG["start_date"] if h_full else \
+            (dt.datetime.fromisoformat(hist_at) - dt.timedelta(days=2)).strftime("%Y-%m-%dT%H:%M:%S")
+        if h_full:
+            for d in deals.values():
+                d.pop("wp", None)
+        try:
+            changed = fetch_success_history(deals, win_ids, since)
+            hist_at = h_started
+            log(f"  Битрикс24: история стадий с {since} — дата успеха уточнена у {changed} сделок")
+        except Exception as e:
+            WARNINGS.append(f"bitrix: история стадий недоступна ({e}) — дата успеха по последнему переходу")
+            log(f"  Битрикс24: история стадий недоступна: {e}")
+            if h_full:
+                hist_at = None
+    else:
+        hist_at = None
+        for d in deals.values():
+            d.pop("wp", None)
+    won = 0
+    for d in deals.values():
+        day = success_day(d, win_ids)
+        if day and day != (d.get("dz") if d.get("st") == "S" else None):
+            d["ws"] = day
+        else:
+            d.pop("ws", None)
+        if not (d.get("st") == "P" and d.get("sg") in win_ids):
+            d.pop("mv", None)
+        if not day:
+            d.pop("wp", None)  # сделка не успешная — дата перехода не нужна
+        won += bool(day)
+    log(f"  Битрикс24: успешных сделок {won} (из них на промежуточных стадиях успеха "
+        f"{sum(1 for d in deals.values() if d.get('st') == 'P' and d.get('ws'))})")
 
     categories = {k: v for k, v in all_cats.items() if not cats or int(k) in cats}
     log(f"  Битрикс24: воронки {', '.join(categories.values())}")
-    return sorted(deals.values(), key=lambda d: d["id"]), stages, categories, rev_field
+    succ = {"success_sig": sig, "stagehist_synced_at": hist_at}
+    return sorted(deals.values(), key=lambda d: d["id"]), stages, categories, rev_field, succ
 
 
 def _cat_key(name) -> str:
@@ -1108,13 +1234,14 @@ def main():
     deals, stages, categories = prev.get("deals", []), prev.get("stages", {}), prev.get("categories", {})
     revenue_field = prev.get("revenue_field")
     bitrix_synced = prev.get("bitrix_synced_at")
+    succ = {k: prev.get(k) for k in ("success_sig", "stagehist_synced_at")}
     if deals and any("cat" not in d or "tm" not in d for d in deals):
         log("Битрикс24: в сохранённых сделках не хватает полей — перезагружаю все сделки")
         prev = {**prev, "deals": [], "bitrix_synced_at": None}
     if CONFIG["bitrix"].get("enabled") and env("BITRIX_WEBHOOK_URL"):
         try:
             started = dt.datetime.now(dt.timezone.utc).replace(tzinfo=None).isoformat(timespec="seconds")
-            deals, stages, categories, revenue_field = fetch_bitrix(prev, rates, full)
+            deals, stages, categories, revenue_field, succ = fetch_bitrix(prev, rates, full)
             bitrix_synced = started
             try:
                 fetch_first_messages(deals, today)
@@ -1163,6 +1290,9 @@ def main():
         # правила каналов, по которым посчитаны сделки (меняются — сделки перезагружаются)
         "channel_rules_sig": channel_rules_sig() if bitrix_synced and bitrix_synced != prev.get("bitrix_synced_at")
                              else prev.get("channel_rules_sig"),
+        # стадии успеха и синхронизация истории стадий (меняются стадии — история перечитывается)
+        **succ,
+        "success_stages": CONFIG["bitrix"].get("success_stages") or [],
         "errors": errors + WARNINGS,
         "revenue_field": revenue_field,
         "ads": ads,
